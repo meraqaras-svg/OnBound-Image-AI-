@@ -2,7 +2,7 @@ export type WorkspaceMode = 'visual' | 'dialogue';
 
 export type AspectRatio = '1:1' | '16:9' | '9:16';
 
-export type ImageEngineMode = 'standard_hf' | 'anime' | 'unfiltered_fal' | 'ghost';
+export type ImageEngineMode = 'standard_hf' | 'anime' | 'ghost';
 
 export type StdStyleSubMode =
   | 'general'
@@ -19,6 +19,8 @@ export type MembershipTier = 'low' | 'mid' | 'unlimited';
 export type QualityTier = 'low' | 'mid' | 'high';
 
 export type PersonaIntensity = 'direct' | 'street' | 'unfiltered';
+
+export type ChatMode = 'normal' | 'raw';
 
 export type CreditPool = 'unfiltered' | 'standard' | 'chat';
 
@@ -72,7 +74,7 @@ export interface GeneratedArtwork {
   seed: number;
   latencyMs: number;
   createdAt: string;
-  source: 'runware' | 'modelslab' | 'cloudflare' | 'pollinations' | 'fal' | 'hf' | 'preview';
+  source: 'nvidia' | 'runware' | 'modelslab' | 'cloudflare' | 'pollinations' | 'fal' | 'hf' | 'preview';
 }
 
 export interface GenerationProgress {

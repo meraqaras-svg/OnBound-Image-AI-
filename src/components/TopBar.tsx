@@ -41,22 +41,8 @@ export const TopBar: React.FC<TopBarProps> = ({
             <PanelLeft className="w-4 h-4" aria-hidden="true" />
           </motion.button>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <svg
-              width="19"
-              height="19"
-              viewBox="0 0 24 24"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-              aria-hidden="true"
-              className="shrink-0"
-            >
-              <circle cx="12" cy="12" r="8.25" stroke="#F4F4F6" strokeWidth="2.4" />
-              <rect x="10.8" y="1.75" width="2.4" height="8.8" rx="1" fill="#E5484D" />
-            </svg>
-            <span className="text-[13px] font-semibold tracking-[0.16em] text-[#F4F4F6]/90 whitespace-nowrap">
-              UNBOUND
-            </span>
+          <div className="flex items-center shrink-0">
+            <img src="/logo.svg" alt="OnBound" className="h-7 w-auto object-contain select-none" />
           </div>
         </div>
 

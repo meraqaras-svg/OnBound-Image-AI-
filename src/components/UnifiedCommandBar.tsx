@@ -2,25 +2,22 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowUp,
+  Eye,
   EyeOff,
-  Flame,
   ImagePlus,
   Loader2,
   Lock,
-  Mic,
-  MicOff,
   RectangleHorizontal,
   RectangleVertical,
   Shield,
   Sparkles,
   Square,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import type {
   AspectRatio,
   ChatImageAttachment,
+  ChatMode,
   ImageEngineMode,
   PersonaIntensity,
   QualityTier,
@@ -28,7 +25,7 @@ import type {
   WorkspaceMode,
 } from '../types/studio';
 import { PERSONA_CONFIGS } from '../utils/studioLogic';
-import { STD_STYLE_SUBMODES, isUnfilteredEngine } from '../utils/promptQuality';
+import { STD_STYLE_SUBMODES } from '../utils/promptQuality';
 
 interface UnifiedCommandBarProps {
   mode: WorkspaceMode;
@@ -44,6 +41,8 @@ interface UnifiedCommandBarProps {
   onStyleSubModeChange: (style: StdStyleSubMode) => void;
   qualityTier: QualityTier;
   onQualityTierChange: (tier: QualityTier) => void;
+  privacyBlur: boolean;
+  onTogglePrivacyBlur: () => void;
   isGenerating: boolean;
   onGenerate: () => void;
   visualReference?: ChatImageAttachment | null;
@@ -51,16 +50,12 @@ interface UnifiedCommandBarProps {
   onAttachVisualReference?: (file: File) => void;
   onRemoveVisualReference?: () => void;
   // Chat props
+  chatMode?: ChatMode;
   dialogueInput: string;
   onDialogueInputChange: (value: string) => void;
   dialogueError: string | null;
   persona: PersonaIntensity;
   onPersonaChange: (persona: PersonaIntensity) => void;
-  voiceEnabled: boolean;
-  onVoiceToggle: () => void;
-  isSpeaking: boolean;
-  isListening: boolean;
-  onToggleMic: () => void;
   isStreaming: boolean;
   onSendMessage: () => void;
   chatLocked?: boolean;
@@ -81,15 +76,13 @@ const QUALITY_OPTIONS: Array<{ id: QualityTier; label: string }> = [
 const ENGINE_OPTIONS: Array<{
   id: ImageEngineMode;
   label: string;
-  accent: 'neutral' | 'anime' | 'crimson';
+  accent: 'neutral' | 'anime' | 'ghost';
 }> = [
   { id: 'standard_hf', label: 'STD', accent: 'neutral' },
   { id: 'anime', label: 'ANIME', accent: 'anime' },
-  { id: 'unfiltered_fal', label: 'RAW', accent: 'crimson' },
-  { id: 'ghost', label: 'GHOST', accent: 'crimson' },
+  { id: 'ghost', label: 'GHOST', accent: 'ghost' },
 ];
 const PERSONA_OPTIONS: PersonaIntensity[] = ['direct', 'street', 'unfiltered'];
-const WAVEFORM_BARS = [0.4, 0.88, 1, 0.56, 0.92];
 
 function AspectIcon({ ratio }: { ratio: AspectRatio }) {
   if (ratio === '1:1') return <Square className="w-3 h-3" aria-hidden="true" />;
@@ -100,8 +93,7 @@ function AspectIcon({ ratio }: { ratio: AspectRatio }) {
 function EngineIcon({ engine }: { engine: ImageEngineMode }) {
   if (engine === 'standard_hf') return <Shield className="w-3 h-3" aria-hidden="true" />;
   if (engine === 'anime') return <Sparkles className="w-3 h-3" aria-hidden="true" />;
-  if (engine === 'ghost') return <EyeOff className="w-3 h-3" aria-hidden="true" />;
-  return <Flame className="w-3 h-3" aria-hidden="true" />;
+  return <EyeOff className="w-3 h-3" aria-hidden="true" />;
 }
 
 export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
@@ -117,22 +109,20 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
   onStyleSubModeChange,
   qualityTier,
   onQualityTierChange,
+  privacyBlur,
+  onTogglePrivacyBlur,
   isGenerating,
   onGenerate,
   visualReference = null,
   isAttachingReference = false,
   onAttachVisualReference,
   onRemoveVisualReference,
+  chatMode = 'normal',
   dialogueInput,
   onDialogueInputChange,
   dialogueError,
   persona,
   onPersonaChange,
-  voiceEnabled,
-  onVoiceToggle,
-  isSpeaking,
-  isListening,
-  onToggleMic,
   isStreaming,
   onSendMessage,
   chatLocked = false,
@@ -149,7 +139,6 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
 
   const activeValue = mode === 'visual' ? visualPrompt : dialogueInput;
   const activeError = mode === 'visual' ? visualError : dialogueError;
-  const isRawVisual = mode === 'visual' && isUnfilteredEngine(engineMode);
   const showStdStyleBar = mode === 'visual' && engineMode === 'standard_hf';
   const isDialogueDisabled = mode === 'dialogue' && chatLocked;
   const isBusy = mode === 'visual' ? isGenerating : isStreaming;
@@ -293,9 +282,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`command-pill-shell ${
-            isRawVisual ? 'command-pill-shell-raw' : ''
-          } ${isDialogueDisabled ? 'opacity-65' : ''} ${
+          className={`command-pill-shell ${isDialogueDisabled ? 'opacity-65' : ''} ${
             isDraggingFile ? 'ring-2 ring-white/30 border-white/25' : ''
           } w-full rounded-3xl px-4 pt-3 pb-2.5`}
         >
@@ -437,12 +424,16 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                   ? 'Describe how to edit or reimagine this reference...'
                   : engineMode === 'ghost'
                     ? 'Ephemeral GHOST frame (never saved to Vault)...'
-                    : 'Imagine anything or paste/drop a reference image...'
+                    : onAttachVisualReference
+                      ? 'Imagine anything or paste/drop a reference image...'
+                      : 'Imagine anything...'
                 : isDialogueDisabled
                   ? 'Chat kilitli — aboneliğini yükselt...'
                   : chatAttachment
                     ? 'Ask anything about this image...'
-                    : 'Ask anything or paste/drop an image...'
+                    : chatMode === 'normal'
+                      ? 'Ask anything (Normal · GPT-4o-mini)...'
+                      : 'Ask anything or paste/drop an image...'
             }
             aria-label={mode === 'visual' ? 'Visual generation prompt' : 'Chat message input'}
             className="max-h-[132px] min-h-[34px] w-full resize-none bg-transparent px-1 py-0.5 text-[15px] text-[#F4F4F6] placeholder:text-[#8A8F98]/60 focus:outline-none leading-relaxed disabled:cursor-not-allowed"
@@ -483,7 +474,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                   </>
                 ) : null}
 
-                {/* 4 Primary Engines: STD | ANIME | RAW | GHOST */}
+                {/* 3 Primary Engines: STD | ANIME | GHOST */}
                 <div role="group" aria-label="Generation mode" className="flex items-center gap-0.5">
                   {ENGINE_OPTIONS.map((opt) => {
                     const selected = engineMode === opt.id;
@@ -495,9 +486,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                         onClick={() => onEngineModeChange(opt.id)}
                         className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 font-mono text-[10.5px] tracking-[0.04em] whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 ${
                           selected
-                            ? opt.accent === 'crimson'
-                              ? 'bg-[#E5484D]/18 text-[#E5484D]'
-                              : 'bg-white/[0.12] text-[#F4F4F6]'
+                            ? 'bg-white/[0.12] text-[#F4F4F6]'
                             : 'text-[#8A8F98] hover:text-[#F4F4F6] hover:bg-white/[0.05]'
                         }`}
                       >
@@ -591,74 +580,64 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                   </>
                 ) : null}
 
-                {/* Persona Selector */}
-                <div role="group" aria-label="Persona" className="flex items-center gap-0.5">
-                  {PERSONA_OPTIONS.map((key) => {
-                    const selected = persona === key;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        disabled={isDialogueDisabled}
-                        aria-pressed={selected}
-                        onClick={() => onPersonaChange(key)}
-                        className={`rounded-full px-2.5 py-1.5 text-[12px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 ${
-                          selected
-                            ? key === 'unfiltered'
-                              ? 'bg-[#E5484D]/18 text-[#E5484D]'
-                              : 'bg-white/[0.11] text-[#F4F4F6]'
-                            : 'text-[#8A8F98] hover:text-[#F4F4F6] hover:bg-white/[0.05]'
-                        }`}
-                      >
-                        {PERSONA_CONFIGS[key].label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <span aria-hidden="true" className="mx-0.5 h-3.5 w-px bg-white/[0.08]" />
-
-                {/* Voice TTS Toggle */}
-                <button
-                  type="button"
-                  disabled={isDialogueDisabled}
-                  aria-pressed={voiceEnabled}
-                  onClick={onVoiceToggle}
-                  data-testid="tts-waveform"
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 ${
-                    isSpeaking
-                      ? 'bg-[#E5484D]/16 text-[#F4F4F6]'
-                      : voiceEnabled
-                        ? 'bg-white/[0.08] text-[#F4F4F6]'
-                        : 'text-[#8A8F98] hover:text-[#F4F4F6] hover:bg-white/[0.05]'
-                  }`}
-                >
-                  {isSpeaking ? (
-                    <span className="flex items-center gap-[2px] h-3" aria-hidden="true">
-                      {WAVEFORM_BARS.map((peak, index) => (
-                        <span
-                          key={index}
-                          className="animate-voice-wave w-[2px] rounded-full bg-[#E5484D]"
-                          style={{
-                            height: `${Math.round(peak * 100)}%`,
-                            animationDelay: `${index * 95}ms`,
-                            animationDuration: `${0.64 + (index % 3) * 0.14}s`,
-                          }}
-                        />
-                      ))}
-                    </span>
-                  ) : voiceEnabled ? (
-                    <Volume2 className="w-3.5 h-3.5 text-[#E5484D]" aria-hidden="true" />
-                  ) : (
-                    <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
-                  )}
-                  <span>Voice</span>
-                </button>
+                {/* Persona Selector (RawDialogue mode) or Normal Mode Pill */}
+                {chatMode === 'raw' ? (
+                  <div role="group" aria-label="Persona" className="flex items-center gap-0.5">
+                    {PERSONA_OPTIONS.map((key) => {
+                      const selected = persona === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          disabled={isDialogueDisabled}
+                          aria-pressed={selected}
+                          onClick={() => onPersonaChange(key)}
+                          className={`rounded-full px-2.5 py-1.5 text-[12px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 ${
+                            selected
+                              ? key === 'unfiltered'
+                                ? 'bg-[#E5484D]/18 text-[#E5484D]'
+                                : 'bg-white/[0.11] text-[#F4F4F6]'
+                              : 'text-[#8A8F98] hover:text-[#F4F4F6] hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          {PERSONA_CONFIGS[key].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <span className="inline-flex items-center rounded-full bg-white/[0.06] border border-white/[0.08] px-2.5 py-1 font-mono text-[10.5px] tracking-[0.04em] text-[#F4F4F6]/85 whitespace-nowrap">
+                    Normal · GPT-4o-mini
+                  </span>
+                )}
               </div>
             )}
 
-            {/* Right Action Controls (Chat remaining counter + Mic + Circular Send/Generate) */}
+            {/* Right Action Controls (Privacy Blur in Visual mode, remaining counter in Chat, Circular Send/Generate) */}
             <div className="flex items-center gap-2 shrink-0">
+              {mode === 'visual' ? (
+                <button
+                  type="button"
+                  data-testid="privacy-blur-toggle"
+                  aria-pressed={privacyBlur}
+                  aria-label={privacyBlur ? 'Disable Privacy Blur' : 'Enable Privacy Blur'}
+                  title={privacyBlur ? 'Privacy Blur Active (Click to reveal all)' : 'Privacy Blur (Hide generated images)'}
+                  onClick={onTogglePrivacyBlur}
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/35 ${
+                    privacyBlur
+                      ? 'border-[#E5484D]/45 bg-[#E5484D]/16 text-[#E5484D]'
+                      : 'border-white/[0.08] bg-white/[0.04] text-[#8A8F98] hover:text-[#F4F4F6] hover:bg-white/[0.09]'
+                  }`}
+                >
+                  {privacyBlur ? (
+                    <EyeOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="hidden sm:inline">Privacy Blur</span>
+                </button>
+              ) : null}
+
               {mode === 'dialogue' && chatRemainingLabel ? (
                 <span
                   data-testid="chat-remaining-counter"
@@ -666,26 +645,6 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                 >
                   {chatRemainingLabel}
                 </span>
-              ) : null}
-
-              {mode === 'dialogue' ? (
-                <motion.button
-                  type="button"
-                  disabled={isDialogueDisabled}
-                  whileHover={!isDialogueDisabled ? { scale: 1.05 } : undefined}
-                  whileTap={!isDialogueDisabled ? { scale: 0.94 } : undefined}
-                  transition={SPRING}
-                  onClick={onToggleMic}
-                  aria-pressed={isListening}
-                  aria-label={isListening ? 'Stop voice input' : 'Voice input'}
-                  className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 ${
-                    isListening
-                      ? 'bg-[#E5484D] text-[#F4F4F6] shadow-[0_0_20px_rgba(229,72,77,0.45)]'
-                      : 'bg-white/[0.06] text-[#8A8F98] hover:text-[#F4F4F6] hover:bg-white/[0.11]'
-                  }`}
-                >
-                  {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                </motion.button>
               ) : null}
 
               <motion.button
@@ -701,9 +660,7 @@ export const UnifiedCommandBar: React.FC<UnifiedCommandBarProps> = ({
                     ? 'bg-white/[0.06] text-[#8A8F98]'
                     : isBusy
                       ? 'bg-white/[0.08] text-[#8A8F98]'
-                      : isRawVisual
-                        ? 'bg-[#E5484D] hover:bg-[#FF3B30] text-[#F4F4F6] shadow-[0_0_24px_rgba(229,72,77,0.32)]'
-                        : 'bg-[#F4F4F6] hover:bg-white text-[#060608]'
+                      : 'bg-[#F4F4F6] hover:bg-white text-[#060608]'
                 }`}
               >
                 {isDialogueDisabled ? (

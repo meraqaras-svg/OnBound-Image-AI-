@@ -4,18 +4,20 @@ import {
   Check,
   Copy,
   Download,
+  Eye,
   EyeOff,
   Image as ImageIcon,
   MessageSquare,
   Share2,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { GeneratedArtwork } from '../types/studio';
 import { QUALITY_TIER_META } from '../utils/studioLogic';
 import {
+  formatActiveEngineBadge,
   getEngineDisplayLabel,
   getStdStyleSubModeMeta,
-  isUnfilteredEngine,
 } from '../utils/promptQuality';
 import { downloadArtworkImage, shareArtworkImage } from '../utils/imageExport';
 
@@ -23,9 +25,13 @@ interface ImageInspectionModalProps {
   artwork: GeneratedArtwork;
   userEmail?: string;
   isWindowBlurred?: boolean;
+  privacyBlur?: boolean;
+  isPeeked?: boolean;
+  onTogglePeek?: () => void;
   canUseChat?: boolean;
   onAskChat?: (artwork: GeneratedArtwork) => void;
   onShareNotice?: (message: string) => void;
+  onDelete?: (artwork: GeneratedArtwork) => void;
   onClose: () => void;
 }
 
@@ -35,9 +41,13 @@ export const ImageInspectionModal: React.FC<ImageInspectionModalProps> = ({
   artwork,
   userEmail = '',
   isWindowBlurred = false,
+  privacyBlur = false,
+  isPeeked = false,
+  onTogglePeek,
   canUseChat = false,
   onAskChat,
   onShareNotice,
+  onDelete,
   onClose,
 }) => {
   const [copied, setCopied] = useState(false);
@@ -55,8 +65,9 @@ export const ImageInspectionModal: React.FC<ImageInspectionModalProps> = ({
 
   const qualityMeta = QUALITY_TIER_META[artwork.qualityTier ?? 'mid'];
   const modeLabel = getEngineDisplayLabel(artwork.engine);
-  const isRaw = isUnfilteredEngine(artwork.engine);
+  const activeEngineBadge = formatActiveEngineBadge(artwork);
   const isGhost = artwork.isGhost || artwork.engine === 'ghost';
+  const isPrivacyHidden = privacyBlur && !isPeeked;
   const styleMeta =
     artwork.engine === 'standard_hf' && artwork.styleSubMode && artwork.styleSubMode !== 'general'
       ? getStdStyleSubModeMeta(artwork.styleSubMode)
@@ -111,7 +122,7 @@ export const ImageInspectionModal: React.FC<ImageInspectionModalProps> = ({
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 10 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.96, y: 8 }}
+        exit={{ opacity: 0, scale: 0.96, y: 6, transition: { duration: 0.14 } }}
         transition={SPRING}
         onClick={(e) => e.stopPropagation()}
         className="relative flex max-h-[90vh] max-w-[94vw] w-full lg:w-auto flex-col lg:flex-row overflow-hidden rounded-3xl border border-white/[0.09] bg-[#0B0C10]/96 shadow-[0_32px_100px_rgba(0,0,0,0.92)]"
@@ -145,10 +156,55 @@ export const ImageInspectionModal: React.FC<ImageInspectionModalProps> = ({
                 draggable={!isGhost}
                 onError={() => setImgError(true)}
                 data-testid="inspection-modal-image"
-                className={`block max-h-[54vh] lg:max-h-[82vh] max-w-[90vw] lg:max-w-[calc(90vw-380px)] w-auto h-auto object-contain rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.75)] transition-[filter] duration-200 ${
-                  isGhost && isWindowBlurred ? 'blur-[24px]' : ''
+                data-privacy-blurred={isPrivacyHidden ? 'true' : 'false'}
+                className={`block max-h-[54vh] lg:max-h-[82vh] max-w-[90vw] lg:max-w-[calc(90vw-380px)] w-auto h-auto object-contain rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.75)] transition-[filter,transform] duration-200 ${
+                  isPrivacyHidden
+                    ? 'blur-xl scale-105'
+                    : isGhost && isWindowBlurred
+                      ? 'blur-[24px]'
+                      : ''
                 }`}
               />
+
+              {/* Centered Privacy Blur Badge inside Fullscreen Modal */}
+              {isPrivacyHidden ? (
+                <button
+                  type="button"
+                  data-testid="modal-privacy-blur-badge"
+                  onClick={() => onTogglePeek?.()}
+                  aria-label="Reveal hidden image"
+                  className="absolute inset-0 z-10 flex items-center justify-center bg-black/25 px-4 cursor-pointer focus-visible:outline-none"
+                >
+                  <span className="inline-flex items-center gap-2 rounded-full border border-white/[0.16] bg-black/82 px-4 py-2 text-[12.5px] font-medium text-[#F4F4F6] backdrop-blur-md shadow-[0_10px_30px_rgba(0,0,0,0.72)] hover:border-white/[0.3] hover:bg-black/92 transition-colors">
+                    <EyeOff className="w-3.5 h-3.5 text-[#E5484D]" aria-hidden="true" />
+                    <span>Hidden • Click to Peek</span>
+                  </span>
+                </button>
+              ) : null}
+
+              {/* Quick Peek Toggle Button inside Modal when Privacy Blur is active */}
+              {privacyBlur && onTogglePeek ? (
+                <button
+                  type="button"
+                  data-testid="modal-peek-toggle"
+                  aria-pressed={isPeeked}
+                  onClick={() => onTogglePeek()}
+                  aria-label={isPeeked ? 'Re-hide image' : 'Peek image'}
+                  title={isPeeked ? 'Re-hide image' : 'Temporarily peek image'}
+                  className={`absolute bottom-3 right-3 z-20 inline-flex h-8 w-8 items-center justify-center rounded-full border backdrop-blur-md shadow-[0_6px_20px_rgba(0,0,0,0.65)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/35 ${
+                    isPeeked
+                      ? 'bg-[#E5484D]/22 border-[#E5484D]/45 text-[#E5484D]'
+                      : 'bg-black/80 hover:bg-black/95 border-white/[0.14] text-[#F4F4F6]'
+                  }`}
+                >
+                  {isPeeked ? (
+                    <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              ) : null}
+
               {isGhost && userEmail ? (
                 <div
                   aria-hidden="true"
@@ -164,6 +220,24 @@ export const ImageInspectionModal: React.FC<ImageInspectionModalProps> = ({
                   ))}
                 </div>
               ) : null}
+
+              {/* Active Engine Corner Badge */}
+              <div
+                data-testid="inspection-engine-badge"
+                className="pointer-events-none absolute bottom-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-full bg-black/75 backdrop-blur-md border border-white/[0.14] px-2.5 py-0.5 font-mono text-[10px] tracking-[0.06em] uppercase text-[#F4F4F6]/90 shadow-[0_6px_20px_rgba(0,0,0,0.65)]"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    artwork.source === 'pollinations'
+                      ? 'bg-amber-400/90'
+                      : artwork.source === 'preview'
+                        ? 'bg-white/40'
+                        : 'bg-emerald-400/90'
+                  }`}
+                />
+                <span>{activeEngineBadge}</span>
+              </div>
             </div>
           ) : (
             <div className="flex h-64 w-72 flex-col items-center justify-center gap-3 text-[#8A8F98]">
@@ -180,13 +254,7 @@ export const ImageInspectionModal: React.FC<ImageInspectionModalProps> = ({
             <div className="space-y-2 pr-8">
               <p className="text-xs font-medium text-[#8A8F98]">Generation Details</p>
               <div className="flex flex-wrap items-center gap-1.5">
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[11px] tracking-[0.04em] whitespace-nowrap ${
-                    isRaw
-                      ? 'bg-[#E5484D]/16 text-[#E5484D] border border-[#E5484D]/30'
-                      : 'bg-white/[0.06] text-[#F4F4F6] border border-white/[0.08]'
-                  }`}
-                >
+                <span className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[11px] tracking-[0.04em] whitespace-nowrap bg-white/[0.06] text-[#F4F4F6] border border-white/[0.08]">
                   {isGhost ? <EyeOff className="w-3 h-3" aria-hidden="true" /> : null}
                   <span>{modeLabel}</span>
                 </span>
@@ -195,6 +263,19 @@ export const ImageInspectionModal: React.FC<ImageInspectionModalProps> = ({
                     {styleMeta.label}
                   </span>
                 ) : null}
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] border border-white/[0.1] px-2.5 py-1 font-mono text-[10.5px] tracking-[0.05em] uppercase text-[#F4F4F6] whitespace-nowrap">
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      artwork.source === 'pollinations'
+                        ? 'bg-amber-400/90'
+                        : artwork.source === 'preview'
+                          ? 'bg-white/40'
+                          : 'bg-emerald-400/90'
+                    }`}
+                  />
+                  <span>{activeEngineBadge}</span>
+                </span>
                 <span className="inline-flex items-center rounded-full bg-white/[0.06] border border-white/[0.08] px-2.5 py-1 font-mono text-[11px] tracking-[0.04em] text-[#F4F4F6] whitespace-nowrap">
                   {qualityMeta.thinkingLabel}
                 </span>
@@ -305,6 +386,25 @@ export const ImageInspectionModal: React.FC<ImageInspectionModalProps> = ({
                 </motion.button>
               </div>
             )}
+
+            {onDelete ? (
+              <motion.button
+                type="button"
+                data-testid="delete-modal-btn"
+                whileHover={{ scale: 1.01 }}
+                whileTap={{ scale: 0.985 }}
+                transition={SPRING}
+                onClick={() => {
+                  onDelete(artwork);
+                  onClose();
+                }}
+                aria-label="Delete image"
+                className="flex w-full items-center justify-center gap-2 rounded-2xl border border-[#E5484D]/25 bg-[#E5484D]/[0.07] hover:bg-[#E5484D]/[0.16] hover:border-[#E5484D]/45 text-[#E5484D] py-2.5 px-4 text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5484D]/45"
+              >
+                <Trash2 className="w-4 h-4" aria-hidden="true" />
+                <span>Görseli Sil</span>
+              </motion.button>
+            ) : null}
           </div>
         </div>
       </motion.div>

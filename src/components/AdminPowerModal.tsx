@@ -343,8 +343,7 @@ export const AdminPowerModal: React.FC<AdminPowerModalProps> = ({
                       </div>
                       <p className="text-xs text-[#8A8F98] truncate">{user.email}</p>
                       <p className="font-mono text-[11px] text-[#8A8F98]/80 tabular-nums">
-                        Today: H:{u.highImg} · M:{u.midImg} · L:{u.lowImg} · RAW:{u.rawImg} · Chat:
-                        {u.chatMsgs}
+                        Today: H:{u.highImg} · M:{u.midImg} · L:{u.lowImg} · Chat:{u.chatMsgs}
                       </p>
                     </div>
 

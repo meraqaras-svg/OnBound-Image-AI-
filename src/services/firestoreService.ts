@@ -51,10 +51,36 @@ import {
 
 const LOCAL_PROFILE_PREFIX = 'onbound_profile_cache_v2_';
 const LOCAL_VAULT_PREFIX = 'onbound_vault_cache_v1_';
+const LOCAL_DELETED_IDS_PREFIX = 'onbound_deleted_gallery_ids_v1_';
 const LOCAL_ADMIN_USERS_KEY = 'onbound_admin_users_preview_v1';
 const SDK_CONNECT_TIMEOUT_MS = 4500;
 
 let preferRestTransport = false;
+
+export function readDeletedArtworkIds(uid: string): string[] {
+  if (typeof window === 'undefined' || !uid) return [];
+  try {
+    const raw = window.localStorage.getItem(`${LOCAL_DELETED_IDS_PREFIX}${uid}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordDeletedArtworkId(uid: string, artworkId: string): string[] {
+  if (typeof window === 'undefined' || !uid || !artworkId) return [];
+  const next = Array.from(new Set([artworkId, ...readDeletedArtworkIds(uid)])).slice(0, 200);
+  try {
+    window.localStorage.setItem(`${LOCAL_DELETED_IDS_PREFIX}${uid}`, JSON.stringify(next));
+  } catch {
+    // Ignore storage restriction
+  }
+  return next;
+}
 
 function toEpochMs(value: unknown, fallbackMs: number): number {
   if (value instanceof Timestamp) return value.toMillis();
@@ -536,11 +562,10 @@ async function persistDailyUsage(profile: UserQuotaProfile): Promise<void> {
 
 export async function consumeImageGenerationUsage(
   profile: UserQuotaProfile,
-  qualityTier: QualityTier,
-  isRaw: boolean
+  qualityTier: QualityTier
 ): Promise<UserQuotaProfile> {
   if (isUnlimitedProfile(profile)) return profile;
-  const updated = recordImageUsageLocally(profile, qualityTier, isRaw);
+  const updated = recordImageUsageLocally(profile, qualityTier);
   await persistDailyUsage(updated);
   return updated;
 }
@@ -802,7 +827,8 @@ export async function loadVaultGenerations(uid: string): Promise<GeneratedArtwor
         aspectRatio: d.aspectRatio === '1:1' || d.aspectRatio === '9:16' ? d.aspectRatio : '16:9',
         width: typeof d.width === 'number' ? d.width : 1024,
         height: typeof d.height === 'number' ? d.height : 1024,
-        engine: d.engine === 'standard_hf' ? 'standard_hf' : 'unfiltered_fal',
+        engine:
+          d.engine === 'anime' || d.engine === 'ghost' ? d.engine : 'standard_hf',
         qualityTier,
         model: String(d.model ?? 'FLUX.1-DEV'),
         safetyOff: d.safetyOff !== false,
@@ -810,6 +836,9 @@ export async function loadVaultGenerations(uid: string): Promise<GeneratedArtwor
         latencyMs: typeof d.latencyMs === 'number' ? d.latencyMs : 1200,
         createdAt: new Date(createdAtMs).toISOString(),
         source:
+          d.source === 'nvidia' ||
+          d.source === 'runware' ||
+          d.source === 'modelslab' ||
           d.source === 'cloudflare' ||
           d.source === 'pollinations' ||
           d.source === 'fal' ||
@@ -959,6 +988,7 @@ export async function saveGenerationToVault(
 }
 
 export async function deleteGenerationFromVault(uid: string, generationId: string): Promise<void> {
+  recordDeletedArtworkId(uid, generationId);
   const remaining = readCachedVault(uid).filter((item) => item.id !== generationId);
   writeCachedVault(uid, remaining);
 

@@ -1,18 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Check, Copy, Lock, Play, RotateCcw, Square } from 'lucide-react';
-import type { ChatMessage, PersonaIntensity } from '../types/studio';
+import { Check, Copy, Flame, Lock, RotateCcw, Sparkles } from 'lucide-react';
+import type { ChatMessage, ChatMode, PersonaIntensity } from '../types/studio';
 
 interface RawDialogueProps {
   messages: ChatMessage[];
   persona: PersonaIntensity;
+  chatMode: ChatMode;
+  onChatModeChange: (mode: ChatMode) => void;
   isStreaming: boolean;
-  isSpeaking: boolean;
-  speakingMessageId: string | null;
   lockedByLowTier: boolean;
   limitReached: boolean;
-  onSpeakMessage: (text: string, id: string) => void;
-  onStopSpeech: () => void;
   onClearThread: () => void;
   onSelectStarter: (prompt: string) => void;
 }
@@ -61,21 +59,37 @@ const STARTERS: Record<PersonaIntensity, string[]> = {
   ],
 };
 
+const NORMAL_STARTERS: string[] = [
+  'Karmaşık bir konuyu sade ve akıcı bir Türkçe ile özetle.',
+  'Haftalık çalışma planımı daha verimli hale getirmek için öneriler ver.',
+  'Yeni bir yazılım projesine başlarken mimariyi nasıl kurmalıyım?',
+];
+
 export const RawDialogue: React.FC<RawDialogueProps> = ({
   messages,
   persona,
+  chatMode,
+  onChatModeChange,
   isStreaming,
-  isSpeaking,
-  speakingMessageId,
   lockedByLowTier,
   limitReached,
-  onSpeakMessage,
-  onStopSpeech,
   onClearThread,
   onSelectStarter,
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore in restricted environments
+        }
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!lockedByLowTier) {
@@ -126,11 +140,61 @@ export const RawDialogue: React.FC<RawDialogueProps> = ({
     );
   }
 
+  const activeStarters = chatMode === 'normal' ? NORMAL_STARTERS : STARTERS[persona];
+
   return (
     <div className="min-h-0 flex-1 w-full overflow-y-auto pb-6">
-      <div className="mx-auto flex min-h-full w-full max-w-[740px] flex-col px-4 sm:px-6 pt-5">
-        {messages.length > 0 ? (
-          <div className="mb-4 flex justify-end">
+      <div className="mx-auto flex min-h-full w-full max-w-[740px] flex-col px-4 sm:px-6 pt-4">
+        {/* Chat Mode Header: Normal (GPT-4o-mini) | RawDialogue (NVIDIA Nemotron / OpenRouter) */}
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <div
+            role="group"
+            aria-label="Chat mode"
+            data-testid="chat-mode-toggle"
+            className="inline-flex items-center rounded-full border border-white/[0.08] bg-white/[0.03] p-1 backdrop-blur-md"
+          >
+            <button
+              type="button"
+              data-testid="chat-mode-normal"
+              aria-pressed={chatMode === 'normal'}
+              onClick={() => onChatModeChange('normal')}
+              className={`relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 ${
+                chatMode === 'normal' ? 'text-[#F4F4F6]' : 'text-[#8A8F98] hover:text-[#F4F4F6]'
+              }`}
+            >
+              {chatMode === 'normal' ? (
+                <motion.span
+                  layoutId="chat-mode-pill"
+                  transition={SPRING}
+                  className="absolute inset-0 rounded-full bg-white/[0.12] border border-white/[0.12]"
+                />
+              ) : null}
+              <Sparkles className="relative z-10 w-3.5 h-3.5" aria-hidden="true" />
+              <span className="relative z-10">Normal</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="chat-mode-raw"
+              aria-pressed={chatMode === 'raw'}
+              onClick={() => onChatModeChange('raw')}
+              className={`relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5484D]/45 ${
+                chatMode === 'raw' ? 'text-[#E5484D]' : 'text-[#8A8F98] hover:text-[#F4F4F6]'
+              }`}
+            >
+              {chatMode === 'raw' ? (
+                <motion.span
+                  layoutId="chat-mode-pill"
+                  transition={SPRING}
+                  className="absolute inset-0 rounded-full bg-[#E5484D]/16 border border-[#E5484D]/35"
+                />
+              ) : null}
+              <Flame className="relative z-10 w-3.5 h-3.5" aria-hidden="true" />
+              <span className="relative z-10">RawDialogue</span>
+            </button>
+          </div>
+
+          {messages.length > 0 ? (
             <button
               type="button"
               onClick={onClearThread}
@@ -140,23 +204,29 @@ export const RawDialogue: React.FC<RawDialogueProps> = ({
               <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Yeni sohbet</span>
             </button>
-          </div>
-        ) : null}
+          ) : (
+            <span className="font-mono text-[10.5px] tracking-[0.05em] uppercase text-[#8A8F98]/80">
+              {chatMode === 'normal' ? 'GPT-4o-mini' : 'Unfiltered'}
+            </span>
+          )}
+        </div>
 
         <div className="flex-1 flex flex-col">
           {messages.length === 0 ? (
             <div className="my-auto py-10 flex flex-col items-center text-center space-y-6">
               <div className="space-y-2">
                 <h1 className="text-3xl sm:text-4xl font-semibold tracking-[-0.035em] text-[#F4F4F6]">
-                  Beyond the limit.
+                  {chatMode === 'normal' ? 'Clear & helpful.' : 'Beyond the limit.'}
                 </h1>
                 <p className="text-sm text-[#8A8F98]">
-                  Direct, unfiltered dialogue in English or Turkish.
+                  {chatMode === 'normal'
+                    ? 'Natural, polite assistant powered by GPT-4o-mini.'
+                    : 'Direct, unfiltered dialogue in Turkish or English.'}
                 </p>
               </div>
 
             <div className="flex flex-wrap items-center justify-center gap-2 max-w-xl">
-              {STARTERS[persona].map((starter) => (
+              {activeStarters.map((starter) => (
                 <motion.button
                   key={starter}
                   type="button"
@@ -176,7 +246,6 @@ export const RawDialogue: React.FC<RawDialogueProps> = ({
           <div className="space-y-7">
             {messages.map((msg, idx) => {
               const isUser = msg.role === 'user';
-              const isThisSpeaking = speakingMessageId === msg.id && isSpeaking;
 
               if (isUser) {
                 return (
@@ -235,27 +304,6 @@ export const RawDialogue: React.FC<RawDialogueProps> = ({
 
                   {!msg.isStreaming ? (
                     <div className="flex items-center gap-1 pt-0.5 text-[#8A8F98]">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          isThisSpeaking ? onStopSpeech() : onSpeakMessage(msg.content, msg.id)
-                        }
-                        aria-label={isThisSpeaking ? 'Stop voice playback' : 'Speak response'}
-                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] hover:text-[#F4F4F6] hover:bg-white/[0.06] transition-colors cursor-pointer"
-                      >
-                        {isThisSpeaking ? (
-                          <>
-                            <Square className="w-2.5 h-2.5 fill-current text-[#E5484D]" />
-                            <span className="text-[#E5484D]">Stop</span>
-                          </>
-                        ) : (
-                          <>
-                            <Play className="w-2.5 h-2.5 fill-current" />
-                            <span>Speak</span>
-                          </>
-                        )}
-                      </button>
-
                       <button
                         type="button"
                         onClick={() => void handleCopy(msg.id, msg.content)}

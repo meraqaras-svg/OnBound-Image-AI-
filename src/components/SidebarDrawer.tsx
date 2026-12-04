@@ -35,6 +35,8 @@ interface SidebarDrawerProps {
   defaultAspectRatio: AspectRatio;
   promptEnhancerEnabled: boolean;
   ghostModeActive: boolean;
+  privacyBlur: boolean;
+  peekedArtworkIds: Record<string, boolean>;
   onClose: () => void;
   onNewSession: () => void;
   onOpenVault: () => void;
@@ -86,6 +88,8 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   defaultAspectRatio,
   promptEnhancerEnabled,
   ghostModeActive,
+  privacyBlur,
+  peekedArtworkIds,
   onClose,
   onNewSession,
   onOpenVault,
@@ -117,7 +121,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     <motion.div
       role="dialog"
       aria-modal="true"
-      aria-label="UNBOUND Sidebar"
+      aria-label="OnBound Sidebar"
       data-testid="sidebar-drawer"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
@@ -136,22 +140,8 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       >
         {/* Drawer Header */}
         <div className="flex h-14 shrink-0 items-center justify-between border-b border-white/[0.08] px-4">
-          <div className="flex items-center gap-2.5 select-none">
-            <svg
-              width="19"
-              height="19"
-              viewBox="0 0 24 24"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-              aria-hidden="true"
-              className="shrink-0"
-            >
-              <circle cx="12" cy="12" r="8.25" stroke="#F4F4F6" strokeWidth="2.4" />
-              <rect x="10.8" y="1.75" width="2.4" height="8.8" rx="1" fill="#E5484D" />
-            </svg>
-            <span className="text-[13px] font-semibold tracking-[0.16em] text-[#F4F4F6] whitespace-nowrap">
-              UNBOUND
-            </span>
+          <div className="flex items-center select-none">
+            <img src="/logo.svg" alt="OnBound" className="h-7 w-auto object-contain select-none" />
           </div>
 
           <button
@@ -221,25 +211,39 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                   </p>
                 ) : (
                   <div className="grid grid-cols-4 gap-1.5">
-                    {vaultItems.slice(0, 4).map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          onInspectArtwork(item);
-                          onClose();
-                        }}
-                        title={item.prompt}
-                        className="group relative aspect-square overflow-hidden rounded-xl border border-white/[0.08] bg-[#0B0C10] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/35"
-                      >
-                        <img
-                          src={item.imageUrl}
-                          alt={item.prompt}
-                          referrerPolicy="no-referrer"
-                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
-                        />
-                      </button>
-                    ))}
+                    {vaultItems.slice(0, 4).map((item) => {
+                      const isHidden = privacyBlur && !peekedArtworkIds[item.id];
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            onInspectArtwork(item);
+                            onClose();
+                          }}
+                          title={isHidden ? 'Hidden • Click to inspect' : item.prompt}
+                          className="group relative aspect-square overflow-hidden rounded-xl border border-white/[0.08] bg-[#0B0C10] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/35"
+                        >
+                          <img
+                            src={item.imageUrl}
+                            alt={item.prompt}
+                            referrerPolicy="no-referrer"
+                            data-privacy-blurred={isHidden ? 'true' : 'false'}
+                            className={`h-full w-full object-cover transition-[transform,filter] duration-200 ${
+                              isHidden ? 'blur-xl scale-105' : 'group-hover:scale-105'
+                            }`}
+                          />
+                          {isHidden ? (
+                            <span
+                              aria-hidden="true"
+                              className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25 text-[#F4F4F6]"
+                            >
+                              <EyeOff className="w-3.5 h-3.5 text-[#E5484D]" />
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -331,12 +335,6 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                   label="LOW Model"
                   remaining={imgQuota.low}
                   limit={DAILY_LIMITS.lowImg}
-                />
-                <QuotaProgressBar
-                  label="RAW / GHOST Modu"
-                  remaining={imgQuota.raw}
-                  limit={DAILY_LIMITS.rawImg}
-                  accent="crimson"
                 />
                 <div className="pt-1 border-t border-white/[0.06]">
                   {chatAccess.lockedByLowTier ? (

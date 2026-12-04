@@ -91,6 +91,27 @@ function getServerCloudflarePool(): CloudflarePair[] {
   return pairs;
 }
 
+const NVIDIA_NIM_SCHNELL_ENDPOINT =
+  'https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell';
+const NVIDIA_NIM_DEV_ENDPOINT =
+  'https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-dev';
+const NVIDIA_NIM_TIMEOUT_MS = 45_000;
+
+function getServerNvidiaPool(): string[] {
+  return mergeServerKeyPool([
+    process.env.VITE_NVIDIA_API_KEY,
+    process.env.NVIDIA_API_KEY,
+  ]);
+}
+
+function getServerOpenAiPool(): string[] {
+  return mergeServerKeyPool([
+    process.env.VITE_GPT_AI_API,
+    process.env.GPT_AI_API,
+    process.env.OPENAI_API_KEY,
+  ]);
+}
+
 function getServerRunwarePool(): string[] {
   return mergeServerKeyPool([
     process.env.VITE_RUNWARE_API_KEY,
@@ -134,6 +155,8 @@ async function handleCloudflareImageRequest(req: express.Request, res: express.R
   const numSteps = Number.isFinite(rawSteps)
     ? Math.min(8, Math.max(1, Math.round(rawSteps)))
     : 8;
+  const width = clampDimension(req.body?.width, 1024);
+  const height = clampDimension(req.body?.height, 1024);
 
   const pairs = getServerCloudflarePool();
   if (pairs.length === 0) {
@@ -144,7 +167,7 @@ async function handleCloudflareImageRequest(req: express.Request, res: express.R
   for (const pair of pairs) {
     try {
       const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(pair.accountId)}/ai/run/@cf/black-forest-labs/flux-1-schnell`;
-      const upstream = await fetch(endpoint, {
+      let upstream = await fetch(endpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${pair.token}`,
@@ -153,8 +176,25 @@ async function handleCloudflareImageRequest(req: express.Request, res: express.R
         body: JSON.stringify({
           prompt: rawPrompt,
           num_steps: numSteps,
+          width,
+          height,
         }),
       });
+
+      // Fallback cleanly if an account's FLUX Schnell deployment rejects explicit width/height params
+      if (upstream.status === 400 || upstream.status === 422) {
+        upstream = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${pair.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            prompt: rawPrompt,
+            num_steps: numSteps,
+          }),
+        });
+      }
 
       if (!upstream.ok) {
         continue;
@@ -192,6 +232,245 @@ async function handleCloudflareImageRequest(req: express.Request, res: express.R
   res.status(503).json({ error: 'Cloudflare Workers AI unavailable' });
 }
 
+function detectBase64ImageMime(cleanBase64: string): string {
+  if (cleanBase64.startsWith('iVBOR')) return 'image/png';
+  if (cleanBase64.startsWith('UklGR')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+function base64ToImageDataUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:image/')) return trimmed;
+  const clean = trimmed.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/=]{64,}$/.test(clean)) return '';
+  const mime = detectBase64ImageMime(clean);
+  return `data:${mime};base64,${clean}`;
+}
+
+function extractNvidiaErrorMessage(rawText: string, status: number): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return `NVIDIA NIM HTTP ${status}`;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: { message?: unknown } | unknown;
+      message?: unknown;
+      detail?: unknown;
+      title?: unknown;
+    };
+    const nested =
+      parsed.error && typeof parsed.error === 'object'
+        ? (parsed.error as { message?: unknown }).message
+        : parsed.error;
+    const candidate =
+      (typeof nested === 'string' && nested.trim()) ||
+      (typeof parsed.detail === 'string' && parsed.detail.trim()) ||
+      (typeof parsed.message === 'string' && parsed.message.trim()) ||
+      (typeof parsed.title === 'string' && parsed.title.trim()) ||
+      '';
+    if (candidate) return candidate;
+  } catch {
+    // Non-JSON error body
+  }
+  if (/^<!doctype\s+html|^<html/i.test(trimmed)) {
+    return `NVIDIA NIM HTTP ${status} (upstream returned HTML error page)`;
+  }
+  return trimmed.slice(0, 400);
+}
+
+async function handleNvidiaImageRequest(req: express.Request, res: express.Response) {
+  if (!isAllowedSameOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin', status: 403 });
+    return;
+  }
+
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+  if (!prompt || prompt.length > 2500) {
+    res.status(400).json({ error: 'Valid prompt is required', status: 400 });
+    return;
+  }
+
+  const rawQuality = typeof req.body?.qualityTier === 'string' ? req.body.qualityTier.trim().toLowerCase() : 'mid';
+  const isHighQuality = rawQuality === 'high' || rawQuality === 'max';
+  const width = clampDimension(req.body?.width, 1024);
+  const height = clampDimension(req.body?.height, 1024);
+
+  const keys = getServerNvidiaPool();
+  if (keys.length === 0) {
+    res.status(503).json({
+      error: 'NVIDIA NIM not configured (missing VITE_NVIDIA_API_KEY or NVIDIA_API_KEY)',
+      status: 503,
+      code: 'not_configured',
+    });
+    return;
+  }
+
+  const endpoint = isHighQuality ? NVIDIA_NIM_DEV_ENDPOINT : NVIDIA_NIM_SCHNELL_ENDPOINT;
+  const modelName = isHighQuality ? 'black-forest-labs/flux.1-dev' : 'black-forest-labs/flux.1-schnell';
+
+  let lastStatus = 502;
+  let lastError = 'NVIDIA NIM image generation unavailable';
+  let skipRetry = false;
+
+  for (const apiKey of keys) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), NVIDIA_NIM_TIMEOUT_MS);
+    try {
+      const requestBody: Record<string, unknown> = isHighQuality
+        ? {
+            prompt,
+            mode: 'base',
+            cfg_scale: 3.5,
+            width,
+            height,
+            steps: 30,
+          }
+        : {
+            prompt,
+            width,
+            height,
+            steps: 4,
+          };
+
+      let upstream = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
+
+      // Retry cleanly with 1024x1024 strict minimal schema if NIM rejects custom aspect dimensions
+      if (upstream.status === 400 || upstream.status === 422) {
+        upstream = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            prompt,
+            width: 1024,
+            height: 1024,
+            steps: isHighQuality ? 28 : 4,
+          }),
+          signal: controller.signal,
+        });
+      }
+
+      if (!upstream.ok) {
+        const rawErr = await upstream.text().catch(() => '');
+        lastStatus = upstream.status;
+        lastError = extractNvidiaErrorMessage(rawErr, upstream.status);
+        continue;
+      }
+
+      const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (contentType.startsWith('image/')) {
+        const arrayBuf = await upstream.arrayBuffer();
+        if (arrayBuf.byteLength < 4096) {
+          lastStatus = 502;
+          lastError = `NVIDIA NIM returned an undersized image (${arrayBuf.byteLength} bytes)`;
+          continue;
+        }
+        const mime = contentType.split(';')[0].trim() || 'image/jpeg';
+        const base64 = Buffer.from(arrayBuf).toString('base64');
+        res.status(200).json({
+          imageUrl: `data:${mime};base64,${base64}`,
+          width,
+          height,
+          model: modelName,
+          provider: 'NVIDIA NIM • FLUX',
+        });
+        return;
+      }
+
+      const rawText = await upstream.text().catch(() => '');
+      let payload: {
+        image?: string;
+        seed?: number;
+        artifacts?: Array<{ base64?: string; seed?: number; finishReason?: string }>;
+        data?: Array<{ b64_json?: string; url?: string }>;
+      };
+      try {
+        payload = (rawText ? JSON.parse(rawText) : {}) as typeof payload;
+      } catch {
+        lastStatus = 502;
+        lastError = `NVIDIA NIM returned non-JSON payload: ${rawText.slice(0, 200) || 'empty body'}`;
+        continue;
+      }
+
+      const firstArtifact = Array.isArray(payload.artifacts) ? payload.artifacts[0] : undefined;
+      const firstData = Array.isArray(payload.data) ? payload.data[0] : undefined;
+      const rawBase64 =
+        (typeof payload.image === 'string' && payload.image.trim()) ||
+        (typeof firstArtifact?.base64 === 'string' && firstArtifact.base64.trim()) ||
+        (typeof firstData?.b64_json === 'string' && firstData.b64_json.trim()) ||
+        '';
+      const imageUrl =
+        base64ToImageDataUrl(rawBase64) ||
+        (typeof firstData?.url === 'string' && /^https?:\/\//i.test(firstData.url.trim())
+          ? firstData.url.trim()
+          : '');
+
+      if (!imageUrl) {
+        lastStatus = 502;
+        lastError = 'NVIDIA NIM returned an invalid payload without image or artifacts[0].base64';
+        continue;
+      }
+
+      const resolvedSeed =
+        typeof firstArtifact?.seed === 'number'
+          ? firstArtifact.seed
+          : typeof payload.seed === 'number'
+            ? payload.seed
+            : undefined;
+
+      res.status(200).json({
+        imageUrl,
+        width,
+        height,
+        seed: resolvedSeed,
+        model: modelName,
+        provider: 'NVIDIA NIM • FLUX',
+      });
+      return;
+    } catch (err) {
+      const isAbort = err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+      const isNetworkTypeErr =
+        err instanceof TypeError ||
+        (err instanceof Error && err.message.toLowerCase().includes('failed to fetch'));
+
+      if (isAbort) {
+        lastStatus = 504;
+        lastError = `NVIDIA NIM timed out after ${Math.round(NVIDIA_NIM_TIMEOUT_MS / 1000)}s`;
+        skipRetry = true;
+        // Skip retrying the second NVIDIA key so the client falls back immediately to Runware (FLUX)
+        break;
+      }
+      if (isNetworkTypeErr) {
+        lastStatus = 502;
+        lastError = err instanceof Error ? err.message : 'NVIDIA NIM network fetch failed';
+        skipRetry = true;
+        break;
+      }
+
+      lastStatus = 502;
+      lastError = err instanceof Error ? err.message : 'NVIDIA NIM network error';
+      continue;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  const responseStatus = lastStatus >= 400 && lastStatus <= 599 ? lastStatus : 502;
+  res.status(responseStatus).json({ error: lastError, status: responseStatus, skipRetry });
+}
+
 async function handleRunwareImageRequest(req: express.Request, res: express.Response) {
   if (!isAllowedSameOrigin(req)) {
     res.status(403).json({ error: 'Forbidden origin' });
@@ -218,9 +497,7 @@ async function handleRunwareImageRequest(req: express.Request, res: express.Resp
   const rawSteps = Number(req.body?.steps);
   const steps = Number.isFinite(rawSteps)
     ? Math.min(40, Math.max(4, Math.round(rawSteps)))
-    : model === 'runware:100@1'
-      ? 4
-      : 28;
+    : 30;
   const rawCfg = Number(req.body?.CFGScale);
   const cfgScale = Number.isFinite(rawCfg) ? Math.min(15, Math.max(1, rawCfg)) : 7;
   const checkNSFW = req.body?.checkNSFW === true;
@@ -268,7 +545,7 @@ async function handleRunwareImageRequest(req: express.Request, res: express.Resp
         task.strength = strength;
       }
 
-      const upstream = await fetch('https://api.runware.ai/v1', {
+      let upstream = await fetch('https://api.runware.ai/v1', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -276,6 +553,24 @@ async function handleRunwareImageRequest(req: express.Request, res: express.Resp
         },
         body: JSON.stringify([task]),
       });
+
+      // If FLUX Schnell rejects high step counts or negativePrompt, retry with Schnell-compatible params
+      if ((upstream.status === 400 || upstream.status === 422) && model === 'runware:100@1') {
+        const retryTask: Record<string, unknown> = {
+          ...task,
+          taskUUID: crypto.randomUUID(),
+          steps: Math.min(steps, 8),
+        };
+        delete retryTask.negativePrompt;
+        upstream = await fetch('https://api.runware.ai/v1', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify([retryTask]),
+        });
+      }
 
       if (!upstream.ok) {
         continue;
@@ -331,7 +626,7 @@ async function handleModelslabImageRequest(req: express.Request, res: express.Re
   const width = clampDimension(req.body?.width, 1024);
   const height = clampDimension(req.body?.height, 1024);
   const rawSteps = Number(req.body?.num_inference_steps);
-  const steps = Number.isFinite(rawSteps) ? Math.min(40, Math.max(10, Math.round(rawSteps))) : 28;
+  const steps = Number.isFinite(rawSteps) ? Math.min(40, Math.max(10, Math.round(rawSteps))) : 30;
   const rawGuidance = Number(req.body?.guidance_scale);
   const guidanceScale = Number.isFinite(rawGuidance)
     ? Math.min(15, Math.max(1, rawGuidance))
@@ -632,12 +927,144 @@ async function handleCelebrityCheckRequest(req: express.Request, res: express.Re
   res.status(502).json({ error: 'Celebrity vision check failed' });
 }
 
+async function handleOpenAiChatRequest(req: express.Request, res: express.Response) {
+  if (!isAllowedSameOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+
+  const rawMessages = req.body?.messages;
+  if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+    res.status(400).json({ error: 'Valid messages array is required' });
+    return;
+  }
+
+  const allowedRoles = new Set(['system', 'user', 'assistant']);
+  const sanitizedMessages: Array<{
+    role: 'system' | 'user' | 'assistant';
+    content: string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
+  }> = [];
+
+  for (const item of rawMessages.slice(0, 20)) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as { role?: unknown; content?: unknown };
+    const role = typeof rec.role === 'string' ? rec.role.trim() : '';
+    if (!allowedRoles.has(role)) continue;
+
+    if (typeof rec.content === 'string') {
+      const text = rec.content.trim().slice(0, 8000);
+      if (!text) continue;
+      sanitizedMessages.push({ role: role as 'system' | 'user' | 'assistant', content: text });
+    } else if (Array.isArray(rec.content)) {
+      const parts: Array<
+        { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+      > = [];
+      for (const part of rec.content.slice(0, 4)) {
+        if (!part || typeof part !== 'object') continue;
+        const p = part as { type?: unknown; text?: unknown; image_url?: { url?: unknown } };
+        if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+          parts.push({ type: 'text', text: p.text.trim().slice(0, 6000) });
+        } else if (
+          p.type === 'image_url' &&
+          p.image_url &&
+          typeof p.image_url.url === 'string'
+        ) {
+          const url = p.image_url.url.trim();
+          const isDataImg = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(url);
+          const isHttpImg = /^https?:\/\//i.test(url);
+          if ((isDataImg || isHttpImg) && url.length <= 5_500_000) {
+            parts.push({ type: 'image_url', image_url: { url } });
+          }
+        }
+      }
+      if (parts.length > 0) {
+        sanitizedMessages.push({ role: role as 'system' | 'user' | 'assistant', content: parts });
+      }
+    }
+  }
+
+  if (sanitizedMessages.length === 0) {
+    res.status(400).json({ error: 'Valid messages array is required' });
+    return;
+  }
+
+  const rawTemp = Number(req.body?.temperature);
+  const temperature = Number.isFinite(rawTemp) ? Math.min(1.4, Math.max(0, rawTemp)) : 0.7;
+  const rawFreq = Number(req.body?.frequency_penalty);
+  const frequencyPenalty = Number.isFinite(rawFreq) ? Math.min(2, Math.max(-2, rawFreq)) : 0.25;
+
+  const keys = getServerOpenAiPool();
+  if (keys.length === 0) {
+    res.status(503).json({ error: 'OpenAI API not configured', code: 'not_configured' });
+    return;
+  }
+
+  let lastStatus = 502;
+  let lastError = 'OpenAI request failed';
+
+  for (const apiKey of keys) {
+    try {
+      const upstream = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini',
+          temperature,
+          frequency_penalty: frequencyPenalty,
+          stream: false,
+          messages: sanitizedMessages,
+        }),
+      });
+
+      if (!upstream.ok) {
+        lastStatus = upstream.status;
+        const errPayload = (await upstream.json().catch(() => null)) as {
+          error?: { message?: string };
+        } | null;
+        lastError = errPayload?.error?.message || `OpenAI error (${upstream.status})`;
+        continue;
+      }
+
+      const data = (await upstream.json()) as {
+        model?: string;
+        choices?: Array<{ message?: { content?: string | null } }>;
+      };
+      const content = data.choices?.[0]?.message?.content?.trim() ?? '';
+      if (!content) {
+        lastError = 'OpenAI returned an empty response';
+        continue;
+      }
+
+      res.status(200).json({
+        content,
+        model: data.model || 'gpt-4o-mini',
+        choices: data.choices,
+      });
+      return;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'OpenAI network error';
+      continue;
+    }
+  }
+
+  res.status(lastStatus === 429 ? 429 : 502).json({ error: lastError });
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   const smallJson = express.json({ limit: '128kb' });
   const mediaJson = express.json({ limit: '6mb' });
 
+  app.post('/api/chat', mediaJson, (req, res) => {
+    void handleOpenAiChatRequest(req, res);
+  });
+  app.post('/api/nvidia-image', smallJson, (req, res) => {
+    void handleNvidiaImageRequest(req, res);
+  });
   app.post('/api/cf-image', smallJson, (req, res) => {
     void handleCloudflareImageRequest(req, res);
   });

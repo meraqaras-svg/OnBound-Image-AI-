@@ -1,11 +1,14 @@
 import React from 'react';
 import { motion } from 'motion/react';
-import { Download, Trash2, X } from 'lucide-react';
+import { Download, Eye, EyeOff, Trash2, X } from 'lucide-react';
 import type { GeneratedArtwork } from '../types/studio';
 
 interface VaultDrawerProps {
   items: GeneratedArtwork[];
   activeId: string | null;
+  privacyBlur: boolean;
+  peekedArtworkIds: Record<string, boolean>;
+  onTogglePeekArtwork: (artworkId: string) => void;
   onSelect: (item: GeneratedArtwork) => void;
   onDelete: (id: string) => void;
   onClose: () => void;
@@ -16,6 +19,9 @@ const SPRING = { type: 'spring' as const, stiffness: 380, damping: 32 };
 export const VaultDrawer: React.FC<VaultDrawerProps> = ({
   items,
   activeId,
+  privacyBlur,
+  peekedArtworkIds,
+  onTogglePeekArtwork,
   onSelect,
   onDelete,
   onClose,
@@ -84,6 +90,8 @@ export const VaultDrawer: React.FC<VaultDrawerProps> = ({
           ) : (
             items.map((item) => {
               const selected = item.id === activeId;
+              const isPeeked = Boolean(peekedArtworkIds[item.id]);
+              const isPrivacyHidden = privacyBlur && !isPeeked;
               return (
                 <div key={item.id} className="group relative space-y-2">
                   <button
@@ -106,12 +114,41 @@ export const VaultDrawer: React.FC<VaultDrawerProps> = ({
                         alt={item.prompt}
                         referrerPolicy="no-referrer"
                         data-testid={item.safetyOff ? 'vault-blurred-image' : 'vault-standard-image'}
+                        data-privacy-blurred={isPrivacyHidden ? 'true' : 'false'}
                         className={`h-full w-full object-cover transition-[filter,transform] duration-300 ${
-                          item.safetyOff
-                            ? 'blur-md group-hover:blur-none group-focus-within:blur-none scale-[1.04] group-hover:scale-100'
-                            : 'group-hover:scale-[1.02]'
+                          isPrivacyHidden
+                            ? 'blur-xl scale-105'
+                            : item.safetyOff
+                              ? 'blur-md group-hover:blur-none group-focus-within:blur-none scale-[1.04] group-hover:scale-100'
+                              : 'group-hover:scale-[1.02]'
                         }`}
                       />
+
+                      {isPrivacyHidden ? (
+                        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/25 px-3">
+                          <span
+                            data-testid={`vault-privacy-badge-${item.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTogglePeekArtwork(item.id);
+                            }}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onTogglePeekArtwork(item.id);
+                              }
+                            }}
+                            aria-label="Reveal hidden gallery thumbnail"
+                            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/[0.16] bg-black/82 px-3 py-1.5 text-[11px] font-medium text-[#F4F4F6] backdrop-blur-md shadow-[0_6px_20px_rgba(0,0,0,0.72)] cursor-pointer"
+                          >
+                            <EyeOff className="w-3 h-3 text-[#E5484D]" aria-hidden="true" />
+                            <span>Hidden • Click to Peek</span>
+                          </span>
+                        </div>
+                      ) : null}
                     </div>
 
                     <div className="mt-2 px-0.5 flex items-baseline justify-between gap-3">
@@ -124,7 +161,30 @@ export const VaultDrawer: React.FC<VaultDrawerProps> = ({
                     </div>
                   </button>
 
-                  <div className="absolute top-2.5 right-2.5 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                  <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                    {privacyBlur ? (
+                      <button
+                        type="button"
+                        data-testid={`vault-peek-btn-${item.id}`}
+                        aria-pressed={isPeeked}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onTogglePeekArtwork(item.id);
+                        }}
+                        aria-label={isPeeked ? 'Re-hide thumbnail' : 'Peek thumbnail'}
+                        className={`flex h-7 w-7 items-center justify-center rounded-full backdrop-blur-md cursor-pointer transition-colors ${
+                          isPeeked
+                            ? 'bg-[#E5484D]/25 text-[#E5484D]'
+                            : 'bg-black/75 text-[#F4F4F6]/90 hover:text-white'
+                        }`}
+                      >
+                        {isPeeked ? (
+                          <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={(e) => triggerDownload(item, e)}

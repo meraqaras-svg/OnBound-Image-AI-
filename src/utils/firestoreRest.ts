@@ -239,7 +239,7 @@ export function parseArtworkFromRestDoc(
   const docId = doc.name ? doc.name.split('/').pop() || `gen-${fallbackNowMs}` : `gen-${fallbackNowMs}`;
   const ratioRaw = readRestString(fields, 'aspectRatio', '16:9');
   const aspectRatio = ratioRaw === '1:1' || ratioRaw === '9:16' ? ratioRaw : '16:9';
-  const engineRaw = readRestString(fields, 'engine', 'unfiltered_fal');
+  const engineRaw = readRestString(fields, 'engine', 'standard_hf');
   const sourceRaw = readRestString(fields, 'source', 'preview');
   const qualityRaw = readRestString(fields, 'qualityTier', 'mid');
   const qualityTier: QualityTier =
@@ -251,7 +251,7 @@ export function parseArtworkFromRestDoc(
   const parsedEngine =
     engineRaw === 'standard_hf' || engineRaw === 'anime' || engineRaw === 'ghost'
       ? engineRaw
-      : 'unfiltered_fal';
+      : 'standard_hf';
 
   const parsedStyleSubMode =
     styleSubModeRaw === 'general' ||
@@ -283,6 +283,7 @@ export function parseArtworkFromRestDoc(
     latencyMs: readRestNumber(fields, 'latencyMs', 1200),
     createdAt: new Date(createdAtMs).toISOString(),
     source:
+      sourceRaw === 'nvidia' ||
       sourceRaw === 'runware' ||
       sourceRaw === 'modelslab' ||
       sourceRaw === 'cloudflare' ||

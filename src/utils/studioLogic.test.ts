@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ASPECT_RATIO_SPECS,
   DAILY_LIMITS,
   addArtworkToGallery,
   applyDailyUsageReset,
@@ -13,14 +14,17 @@ import {
   getChatAccessState,
   getInitials,
   getRemainingImageQuota,
+  isArtworkPrivacyBlurred,
   isUnlimitedProfile,
   mapFirebaseErrorMessage,
   parseAgeGateStorage,
+  parsePrivacyBlurStorage,
   recordCelebrityPenaltyLocally,
   recordChatUsageLocally,
   recordImageUsageLocally,
   removeArtworkFromGallery,
   serializeAgeGateStorage,
+  serializePrivacyBlurStorage,
   validateAuthCredentials,
   validatePrompt,
 } from './studioLogic';
@@ -42,7 +46,20 @@ import {
   parseArtworkFromRestDoc,
   parseProfileFromRestDoc,
 } from './firestoreRest';
-import { buildPollinationsImageUrl, normalizePollinationsSeed } from '../services/imageService';
+import {
+  NVIDIA_IMAGE_PROXY_ENDPOINT,
+  NVIDIA_NIM_DEV_ENDPOINT,
+  NVIDIA_NIM_SCHNELL_ENDPOINT,
+  NVIDIA_NIM_TIMEOUT_MS,
+  RETRY_WINDOW_MS,
+  buildNvidiaNimRequestBody,
+  buildPollinationsImageUrl,
+  isHtmlProxyResponse,
+  isNvidiaImmediateFallbackError,
+  normalizePollinationsSeed,
+  parseNvidiaImageResponse,
+  resolveNvidiaNimEndpoint,
+} from '../services/imageService';
 import {
   buildCloudflareAccountPool,
   buildTieredWaterfallPlan,
@@ -51,12 +68,14 @@ import {
   shouldFailoverStatus,
 } from './keyPool';
 import {
+  ANTI_BLUR_NEGATIVE_PROMPT,
   STD_STYLE_SUBMODES,
   applyStyleAndEnginePrompt,
   buildNegativePrompt,
+  formatActiveEngineBadge,
   getEngineDisplayLabel,
-  isUnfilteredEngine,
   smartEnhanceImagePrompt,
+  stripPhotorealisticKeywordsForAnime,
 } from './promptQuality';
 import { readEnv, readEnvKeyPool, readFirstEnv } from '../lib/env';
 import {
@@ -68,6 +87,10 @@ import {
   CHAT_FREQUENCY_PENALTY,
   CHAT_HISTORY_MAX_TURNS,
   CHAT_TEMPERATURE,
+  NORMAL_CHAT_PROXY_ENDPOINT,
+  NORMAL_OPENAI_MODEL,
+  RAW_DIALOGUE_FALLBACK_MODEL,
+  RAW_DIALOGUE_PRIMARY_MODEL,
   buildChatSystemPrompt,
   buildRecentChatHistory,
   getOpenRouterModelChain,
@@ -127,7 +150,7 @@ test('dailyUsage automatically resets when YYYY-MM-DD date changes', () => {
   assert.equal(nextDay.profile.dailyUsage.chatMsgs, 0);
 });
 
-test('Low Tier enforces 2 High, 3 Mid, 4 Low, 2 RAW dual-deduction, and locks Chat', () => {
+test('Low Tier enforces 2 High, 3 Mid, 4 Low quotas and locks Chat', () => {
   let user = makeProfile({ tier: 'low' });
 
   const chat = getChatAccessState(user, FIXED_DAY_MS);
@@ -136,19 +159,17 @@ test('Low Tier enforces 2 High, 3 Mid, 4 Low, 2 RAW dual-deduction, and locks Ch
   assert.equal(chat.reason, 'Aboneliğini adminden rica ederek yükselt');
   assert.equal(formatQuotaBadge(user, 'dialogue', FIXED_DAY_MS), 'LOW TIER');
 
-  assert.equal(canGenerateImage(user, 'high', true, FIXED_DAY_MS).allowed, true);
-  user = recordImageUsageLocally(user, 'high', true, FIXED_DAY_MS);
-  user = recordImageUsageLocally(user, 'high', true, FIXED_DAY_MS);
+  assert.equal(canGenerateImage(user, 'high', FIXED_DAY_MS).allowed, true);
+  user = recordImageUsageLocally(user, 'high', FIXED_DAY_MS);
+  user = recordImageUsageLocally(user, 'high', FIXED_DAY_MS);
 
   assert.equal(user.dailyUsage.highImg, 2);
-  assert.equal(user.dailyUsage.rawImg, 2);
-  assert.equal(canGenerateImage(user, 'high', false, FIXED_DAY_MS).allowed, false);
-  assert.equal(canGenerateImage(user, 'mid', true, FIXED_DAY_MS).allowed, false);
-  assert.equal(canGenerateImage(user, 'mid', false, FIXED_DAY_MS).allowed, true);
+  assert.equal(canGenerateImage(user, 'high', FIXED_DAY_MS).allowed, false);
+  assert.equal(canGenerateImage(user, 'mid', FIXED_DAY_MS).allowed, true);
 
   const rem = getRemainingImageQuota(user, FIXED_DAY_MS);
-  assert.deepEqual(rem, { high: 0, mid: 3, low: 4, raw: 0 });
-  assert.equal(formatQuotaBadge(user, 'visual', FIXED_DAY_MS), 'H:0 · M:3 · L:4 · RAW:0');
+  assert.deepEqual(rem, { high: 0, mid: 3, low: 4, raw: 2 });
+  assert.equal(formatQuotaBadge(user, 'visual', FIXED_DAY_MS), 'H:0 · M:3 · L:4');
 });
 
 test('Mid Tier allows strictly 5 chat messages/day and blocks at 5', () => {
@@ -199,7 +220,7 @@ test('Super-Admin vs Regular Admin vs Unlimited permissions are strictly separat
   assert.equal(isUnlimitedProfile(regularAdmin), true);
   assert.equal(canManageUsers(regularAdmin), false);
   assert.equal(formatQuotaBadge(regularAdmin, 'visual', FIXED_DAY_MS), '∞ UNLIMITED');
-  assert.equal(canGenerateImage(regularAdmin, 'high', true, FIXED_DAY_MS).allowed, true);
+  assert.equal(canGenerateImage(regularAdmin, 'high', FIXED_DAY_MS).allowed, true);
   assert.equal(getChatAccessState(regularAdmin, FIXED_DAY_MS).allowed, true);
 
   const superAdmin = makeProfile({ tier: 'unlimited', isAdmin: true, isSuperAdmin: true });
@@ -236,10 +257,10 @@ test('validation, age gate persistence, gallery operations, and preview dialogue
     aspectRatio: '1:1',
     width: 1024,
     height: 1024,
-    engine: 'unfiltered_fal',
+    engine: 'standard_hf',
     qualityTier: 'high',
-    model: 'RUNWARE · PONY V6',
-    safetyOff: true,
+    model: 'RUNWARE · FLUX',
+    safetyOff: false,
     seed: 100001,
     latencyMs: 900,
     createdAt: new Date().toISOString(),
@@ -356,64 +377,106 @@ test('Engine priority waterfalls wire Runware, ModelsLab, Cloudflare, HF, Fal, a
     { accountId: 'acct_11111111', token: 'tok_c' },
   ]);
 
-  // RAW & GHOST: Runware (Pony V6 XL) -> ModelsLab (pony-diffusion-v6-xl) -> Fal.ai (fal-ai/pony-v6) -> HF -> Pollinations
-  for (const mode of ['unfiltered_fal', 'ghost'] as const) {
+  // Text-to-Image Priority across ALL modes: NVIDIA NIM FLUX (#1) -> Runware (#2) -> Pollinations (#3)
+  for (const mode of ['standard_hf', 'anime', 'ghost'] as const) {
     const plan = buildTieredWaterfallPlan({
       qualityTier: 'high',
       mode,
+      includeNvidiaProxy: true,
       runwareKeys: ['rw_1'],
-      modelslabKeys: ['ml_1'],
       includeRunwareProxy: true,
-      includeModelslabProxy: true,
-      falKeys: ['f1'],
-      hfKeys: ['h1'],
+      modelslabKeys: [],
+      includeModelslabProxy: false,
+      cloudflarePairs: [],
+      includeCloudflareProxy: false,
+      falKeys: [],
+      hfKeys: [],
       pollinationsKeys: ['p1'],
     });
-    assert.equal(plan[0].provider, 'runware');
-    assert.equal(plan[0].provider === 'runware' && plan[0].model, 'civitai:257749@290640');
-    const firstModelslab = plan.findIndex((s) => s.provider === 'modelslab');
-    const firstFal = plan.findIndex((s) => s.provider === 'fal');
-    const firstHf = plan.findIndex((s) => s.provider === 'hf');
+    assert.equal(plan[0].provider, 'nvidia');
+    assert.equal(plan[0].provider === 'nvidia' && plan[0].viaProxy, true);
+    assert.equal(plan[1].provider, 'runware');
     const firstPoll = plan.findIndex((s) => s.provider === 'pollinations');
-    assert.ok(firstModelslab > 0 && firstModelslab < firstFal);
-    assert.ok(firstFal < firstHf && firstHf < firstPoll);
-    assert.equal(plan[firstFal].provider === 'fal' && plan[firstFal].modelId, 'fal-ai/pony-v6');
+    assert.ok(firstPoll > 1);
+    assert.equal(plan.some((s) => (s as { provider: string }).provider === 'omega'), false);
   }
 
-  // ANIME: Runware (Pony V6 XL) -> ModelsLab (pony-diffusion-v6-xl) -> HF (Animagine XL 3.1) -> Fal.ai -> Pollinations
-  const animePlan = buildTieredWaterfallPlan({
-    qualityTier: 'high',
-    mode: 'anime',
-    runwareKeys: ['rw_1'],
-    modelslabKeys: ['ml_1'],
-    falKeys: ['f1'],
-    hfKeys: ['h1'],
-    pollinationsKeys: ['p1'],
-  });
-  assert.equal(animePlan[0].provider === 'runware' && animePlan[0].model, 'civitai:257749@290640');
-  const animeMlIdx = animePlan.findIndex((s) => s.provider === 'modelslab');
-  const animeHfIdx = animePlan.findIndex((s) => s.provider === 'hf');
-  const animeFalIdx = animePlan.findIndex((s) => s.provider === 'fal');
-  assert.ok(animeMlIdx > 0 && animeMlIdx < animeHfIdx && animeHfIdx < animeFalIdx);
+  // NVIDIA NIM quality tier endpoint routing, strict flux.1-schnell payload (no seed/extra_forbidden), and response parser
+  assert.equal(NVIDIA_IMAGE_PROXY_ENDPOINT, '/api/nvidia-image');
   assert.equal(
-    animePlan[animeHfIdx].provider === 'hf' && animePlan[animeHfIdx].modelId,
-    'Linaqruf/animagine-xl-3.1'
+    resolveNvidiaNimEndpoint('low'),
+    'https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell'
   );
-
-  // STD: Cloudflare (/api/cf-image) -> Runware (runware:100@1) -> HF -> Fal -> Pollinations
-  const stdPlan = buildTieredWaterfallPlan({
+  assert.equal(
+    resolveNvidiaNimEndpoint('mid'),
+    NVIDIA_NIM_SCHNELL_ENDPOINT
+  );
+  assert.equal(
+    resolveNvidiaNimEndpoint('high'),
+    NVIDIA_NIM_DEV_ENDPOINT
+  );
+  for (const schnellTier of ['low', 'mid'] as const) {
+    const schnellBody = buildNvidiaNimRequestBody({
+      prompt: 'Obsidian monolith',
+      width: 1024,
+      height: 1024,
+      qualityTier: schnellTier,
+    });
+    assert.deepEqual(Object.keys(schnellBody), ['prompt', 'width', 'height', 'steps']);
+    assert.deepEqual(schnellBody, {
+      prompt: 'Obsidian monolith',
+      width: 1024,
+      height: 1024,
+      steps: 4,
+    });
+    assert.equal('seed' in schnellBody, false);
+    assert.equal('cfg_scale' in schnellBody, false);
+    assert.equal('n' in schnellBody, false);
+  }
+  const devBody = buildNvidiaNimRequestBody({
+    prompt: 'Obsidian monolith',
+    width: 1344,
+    height: 768,
     qualityTier: 'high',
-    mode: 'standard_hf',
-    runwareKeys: ['rw_1'],
-    falKeys: ['f1'],
-    hfKeys: ['h1'],
-    pollinationsKeys: ['p1'],
-    includeCloudflareProxy: true,
   });
-  assert.equal(stdPlan[0].provider, 'cloudflare');
-  assert.equal(stdPlan[0].provider === 'cloudflare' && stdPlan[0].viaProxy, true);
-  assert.equal(stdPlan[1].provider, 'runware');
-  assert.equal(stdPlan[1].provider === 'runware' && stdPlan[1].model, 'runware:100@1');
+  assert.equal('seed' in devBody, false);
+  assert.equal(devBody.steps, 30);
+
+  // 45s cold-start GPU timeout and immediate Runware fallback on AbortError / TypeError: Failed to fetch
+  assert.equal(NVIDIA_NIM_TIMEOUT_MS, 45_000);
+  assert.ok(RETRY_WINDOW_MS >= NVIDIA_NIM_TIMEOUT_MS + 15_000);
+  const abortErr = new Error('The operation was aborted');
+  abortErr.name = 'AbortError';
+  assert.equal(isNvidiaImmediateFallbackError(abortErr), true);
+  assert.equal(isNvidiaImmediateFallbackError(new TypeError('Failed to fetch')), true);
+  assert.equal(isNvidiaImmediateFallbackError(new Error('HTTP 500 internal error')), false);
+
+  // Static preview HTML proxy detection triggers direct browser NVIDIA NIM flux.1-schnell fallback
+  assert.equal(isHtmlProxyResponse('text/html; charset=utf-8', ''), true);
+  assert.equal(isHtmlProxyResponse('text/plain', '  <!DOCTYPE html><html></html>'), true);
+  assert.equal(isHtmlProxyResponse('', '<html><body>SPA</body></html>'), true);
+  assert.equal(isHtmlProxyResponse('application/json', '{"imageUrl":"data:image/png;base64,AAA"}'), false);
+
+  assert.deepEqual(
+    parseNvidiaImageResponse({
+      artifacts: [{ base64: 'iVBORw0KGgoAAAANSUhEUgAA', seed: 98765 }],
+    }),
+    {
+      imageUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA',
+      seed: 98765,
+    }
+  );
+  assert.deepEqual(
+    parseNvidiaImageResponse({
+      image: '/9j/4AAQSkZJRgABAQAAAQABAAD/',
+      seed: 4242,
+    }),
+    {
+      imageUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/',
+      seed: 4242,
+    }
+  );
+  assert.equal(parseNvidiaImageResponse({ artifacts: [{}] }), null);
 
   // Pollinations URL & placeholder guard
   const clamped = normalizePollinationsSeed(1_796_144_115_523);
@@ -422,12 +485,12 @@ test('Engine priority waterfalls wire Runware, ModelsLab, Cloudflare, HF, Fal, a
     'obsidian monolith',
     1344,
     768,
-    false,
     123456,
     'pk_live',
     'flux-realism'
   );
   assert.ok(realismUrl.includes('model=flux-realism'));
+  assert.ok(realismUrl.includes('safe=true'));
   assert.equal(
     isPollinationsRateLimitedOrPlaceholder({
       status: 200,
@@ -451,10 +514,7 @@ test('smartEnhanceImagePrompt and all 8 STD style sub-modes inject exact art-dir
   assert.equal(STD_STYLE_SUBMODES.length, 8);
   assert.equal(getEngineDisplayLabel('standard_hf'), 'STD');
   assert.equal(getEngineDisplayLabel('anime'), 'ANIME');
-  assert.equal(getEngineDisplayLabel('unfiltered_fal'), 'RAW');
   assert.equal(getEngineDisplayLabel('ghost'), 'GHOST');
-  assert.equal(isUnfilteredEngine('ghost'), true);
-  assert.equal(isUnfilteredEngine('anime'), false);
   assert.ok(buildNegativePrompt('anime').includes('bad hands'));
 
   const enhanced = smartEnhanceImagePrompt('  Cinamatic   mountian castel  at  nigth ,, wiht glwoing  lighing ');
@@ -585,7 +645,7 @@ test('recordCelebrityPenaltyLocally deducts 2 credits for standard tiers and ski
   const lowUser = makeProfile({ tier: 'low' });
   const penalizedLow = recordCelebrityPenaltyLocally(lowUser, 'high', 2, FIXED_DAY_MS);
   assert.equal(penalizedLow.dailyUsage.highImg, 2);
-  assert.equal(canGenerateImage(penalizedLow, 'high', false, FIXED_DAY_MS).allowed, false);
+  assert.equal(canGenerateImage(penalizedLow, 'high', FIXED_DAY_MS).allowed, false);
 
   const midUser = makeProfile({ tier: 'mid' });
   const penalizedMid = recordCelebrityPenaltyLocally(midUser, 'mid', 2, FIXED_DAY_MS);
@@ -663,25 +723,107 @@ test('chatService preserves last 12 chronological turns, deduplicates current pr
     ['u-3', 'a-3', 'u-4', 'a-4', 'u-5', 'a-5', 'u-6', 'a-6', 'u-7', 'a-7', 'u-8', 'a-8']
   );
 
-  // Text-only OpenRouter routing prioritizes Llama 3.3 70B -> Hermes 3 405B -> Mistral Small 3.1 + fluent Gemma 4 backups and excludes nemotron-3.5-super-vl
-  const textChain = getOpenRouterModelChain(false, 'nvidia/nemotron-3.5-super-vl:free');
-  assert.deepEqual(textChain, [
-    'meta-llama/llama-3.3-70b-instruct:free',
-    'nousresearch/hermes-3-llama-3.1-405b:free',
-    'mistralai/mistral-small-3.1-24b-instruct:free',
-    'google/gemma-4-31b-it:free',
-    'google/gemma-4-26b-a4b-it:free',
+  // Normal mode routes via server-side /api/chat proxy (gpt-4o-mini) with automatic OpenRouter openrouter/free fallback;
+  // RawDialogue uses OpenRouter NVIDIA Nemotron primary -> openrouter/free automatic fallback for BOTH text and vision
+  assert.equal(NORMAL_CHAT_PROXY_ENDPOINT, '/api/chat');
+  assert.equal(NORMAL_OPENAI_MODEL, 'gpt-4o-mini');
+  assert.equal(RAW_DIALOGUE_PRIMARY_MODEL, 'nvidia/nemotron-3.5-super-vl:free');
+  assert.equal(RAW_DIALOGUE_FALLBACK_MODEL, 'openrouter/free');
+
+  const rawTextChain = getOpenRouterModelChain(false, 'nvidia/nemotron-3.5-super-vl:free');
+  assert.deepEqual(rawTextChain, [
+    'nvidia/nemotron-3.5-super-vl:free',
+    'openrouter/free',
   ]);
-  assert.equal(textChain.some((m) => m.includes('nemotron-3.5-super-vl')), false);
 
-  // Vision OpenRouter routing puts configured / nemotron-3.5-super-vl:free first
-  const visionChain = getOpenRouterModelChain(true, 'nvidia/nemotron-3.5-super-vl:free');
-  assert.equal(visionChain[0], 'nvidia/nemotron-3.5-super-vl:free');
+  const rawVisionChain = getOpenRouterModelChain(true, 'nvidia/nemotron-3.5-super-vl:free');
+  assert.deepEqual(rawVisionChain, [
+    'nvidia/nemotron-3.5-super-vl:free',
+    'openrouter/free',
+  ]);
 
-  // System prompt enforces street-level Turkish slang/dark humor, zero corporate refusal boilerplate, and anti-repetition
-  const sysPrompt = buildChatSystemPrompt('unfiltered');
-  assert.ok(sysPrompt.includes('street-level Turkish slang'));
-  assert.ok(sysPrompt.includes('dark humor'));
-  assert.ok(sysPrompt.includes('corporate refusal boilerplate'));
-  assert.ok(sysPrompt.includes('repetitive filler loops'));
+  // System prompts separate RawDialogue (unfiltered Turkish) vs Normal (polite assistant)
+  const rawPrompt = buildChatSystemPrompt('unfiltered', 'raw');
+  assert.ok(rawPrompt.includes('OnBound RawDialogue'));
+  assert.ok(rawPrompt.includes('street-level Turkish slang'));
+  assert.ok(rawPrompt.includes('refusal disclaimers'));
+  assert.ok(rawPrompt.includes('repetitive filler loops'));
+
+  const normalPrompt = buildChatSystemPrompt('unfiltered', 'normal');
+  assert.ok(normalPrompt.includes('OnBound Assistant'));
+  assert.ok(normalPrompt.includes('polite'));
+  assert.equal(normalPrompt.includes('street-level Turkish slang'), false);
+
+  // Default mode without explicit chatMode argument is Normal
+  const defaultPrompt = buildChatSystemPrompt('unfiltered');
+  assert.ok(defaultPrompt.includes('OnBound Assistant'));
+});
+
+test('High-res 832x1216 portrait specs, anti-blur negative prompts, anime photorealism stripping, and engine badges work cleanly', () => {
+  assert.equal(ASPECT_RATIO_SPECS['9:16'].width, 832);
+  assert.equal(ASPECT_RATIO_SPECS['9:16'].height, 1216);
+  assert.equal(ASPECT_RATIO_SPECS['1:1'].width, 1024);
+  assert.equal(ASPECT_RATIO_SPECS['1:1'].height, 1024);
+
+  for (const mode of ['anime', 'ghost', 'standard_hf'] as const) {
+    assert.ok(buildNegativePrompt(mode).includes(ANTI_BLUR_NEGATIVE_PROMPT));
+  }
+
+  const stripped = stripPhotorealisticKeywordsForAnime(
+    'cyberpunk samurai girl, photorealistic, 35mm lens, detailed skin texture, 3d doll, neon rain'
+  );
+  assert.equal(stripped.toLowerCase().includes('photorealistic'), false);
+  assert.equal(stripped.toLowerCase().includes('35mm lens'), false);
+  assert.equal(stripped.toLowerCase().includes('skin texture'), false);
+  assert.equal(stripped.toLowerCase().includes('3d doll'), false);
+  assert.ok(stripped.toLowerCase().includes('cyberpunk samurai girl'));
+
+  const animeComposed = applyStyleAndEnginePrompt({
+    prompt: 'cyberpunk samurai girl, photorealistic, 35mm lens, skin texture',
+    engine: 'anime',
+    enhanceQuality: true,
+  });
+  assert.ok(animeComposed.includes('score_9'));
+  assert.ok(animeComposed.includes('crisp 2D lineart'));
+  assert.equal(animeComposed.toLowerCase().includes('photorealistic'), false);
+  assert.equal(animeComposed.toLowerCase().includes('35mm'), false);
+  assert.equal(animeComposed.toLowerCase().includes('skin texture'), false);
+
+  assert.equal(
+    formatActiveEngineBadge({ source: 'nvidia', model: 'NVIDIA NIM • FLUX', engine: 'standard_hf' }),
+    'NVIDIA NIM • FLUX'
+  );
+
+  // Privacy Blur persistence & per-card peek helpers
+  assert.equal(parsePrivacyBlurStorage(null), false);
+  assert.equal(parsePrivacyBlurStorage(serializePrivacyBlurStorage(true)), true);
+  assert.equal(parsePrivacyBlurStorage(serializePrivacyBlurStorage(false)), false);
+  assert.equal(isArtworkPrivacyBlurred(false, {}, 'art-1'), false);
+  assert.equal(isArtworkPrivacyBlurred(true, {}, 'art-1'), true);
+  assert.equal(isArtworkPrivacyBlurred(true, { 'art-1': true }, 'art-1'), false);
+  assert.equal(isArtworkPrivacyBlurred(true, { 'art-1': true }, 'art-2'), true);
+  assert.equal(
+    formatActiveEngineBadge({ source: 'runware', model: 'RUNWARE · PONY', engine: 'anime' }),
+    'RUNWARE · PONY'
+  );
+  assert.equal(
+    formatActiveEngineBadge({ source: 'runware', model: 'RUNWARE · FLUX', engine: 'standard_hf' }),
+    'RUNWARE · FLUX'
+  );
+  assert.equal(
+    formatActiveEngineBadge({ source: 'cloudflare', model: 'CF · FLUX', engine: 'standard_hf' }),
+    'CF · FLUX'
+  );
+  assert.equal(
+    formatActiveEngineBadge({ source: 'modelslab', model: 'MODELSLAB', engine: 'standard_hf' }),
+    'MODELSLAB'
+  );
+  assert.equal(
+    formatActiveEngineBadge({ source: 'fal', model: 'FAL', engine: 'standard_hf' }),
+    'FAL'
+  );
+  assert.equal(
+    formatActiveEngineBadge({ source: 'pollinations', model: 'POLLINATIONS', engine: 'standard_hf' }),
+    'POLLINATIONS'
+  );
 });

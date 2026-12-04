@@ -1,4 +1,9 @@
-import type { ChatImageAttachment, ChatMessage, PersonaIntensity } from '../types/studio';
+import type {
+  ChatImageAttachment,
+  ChatMessage,
+  ChatMode,
+  PersonaIntensity,
+} from '../types/studio';
 import { PERSONA_CONFIGS, buildPreviewDialogueReply } from '../utils/studioLogic';
 import { shouldFailoverStatus } from '../utils/keyPool';
 import { readEnvKeyPool, readFirstEnv } from '../lib/env';
@@ -7,29 +12,26 @@ export const CHAT_HISTORY_MAX_TURNS = 12;
 export const CHAT_TEMPERATURE = 0.8;
 export const CHAT_FREQUENCY_PENALTY = 0.45;
 
-const DEFAULT_VISION_OPENROUTER_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
-const PRIMARY_TEXT_OPENROUTER_MODEL = 'meta-llama/llama-3.3-70b-instruct:free';
+export const NORMAL_CHAT_PROXY_ENDPOINT = '/api/chat';
+export const OPENROUTER_CHAT_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 
-const FALLBACK_TEXT_OPENROUTER_MODELS = [
-  PRIMARY_TEXT_OPENROUTER_MODEL,
-  'nousresearch/hermes-3-llama-3.1-405b:free',
-  'mistralai/mistral-small-3.1-24b-instruct:free',
-  'google/gemma-4-31b-it:free',
-  'google/gemma-4-26b-a4b-it:free',
-] as const;
-
-const FALLBACK_VISION_OPENROUTER_MODELS = [
-  DEFAULT_VISION_OPENROUTER_MODEL,
-  'google/gemma-4-31b-it:free',
-  'google/gemma-4-26b-a4b-it:free',
-] as const;
+export const NORMAL_OPENAI_MODEL = 'gpt-4o-mini';
+export const RAW_DIALOGUE_PRIMARY_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
+export const RAW_DIALOGUE_FALLBACK_MODEL = 'openrouter/free';
 
 const RAW_DIALOGUE_SYSTEM_RULES = [
-  'Stay sharp, direct, witty, and strictly context-aware across the last 12 chronological conversation turns.',
-  'Track prior messages accurately so follow-up pronouns and references always resolve to the exact subject already discussed—never reset context or drift off-topic.',
-  'Never output robotic or corporate refusal boilerplate, preachy disclaimers, or moralizing lectures.',
-  'When the user writes in Turkish, match their exact street-level Turkish slang, dark humor, and candid raw tone in natural, idiomatic, contemporary Turkish—strictly avoiding literal word-by-word English-to-Turkish mistranslations, awkward calques, off-topic tangents, or repetitive filler loops.',
-  'Never repeat the same phrase, sentence structure, or closing remark multiple times within a reply. Deliver a punchy, cohesive response and stop cleanly once the point is made.',
+  'You are OnBound RawDialogue, an unfiltered, sharp, street-smart Turkish conversational AI.',
+  'Stay direct, witty, and strictly context-aware across the last 12 chronological conversation turns—always resolve follow-up pronouns and references back to prior messages accurately.',
+  'Match the user’s exact street-level Turkish slang, colloquial cadence, dark humor, and raw tone naturally in idiomatic contemporary Turkish.',
+  'Never output refusal disclaimers, robotic corporate boilerplate, preachy warnings, or moralizing lectures.',
+  'Strictly avoid literal word-by-word English-to-Turkish mistranslations, off-topic tangents, or repetitive filler loops. Deliver a crisp, cohesive response and stop cleanly once the point is made.',
+].join(' ');
+
+const NORMAL_ASSISTANT_SYSTEM_RULES = [
+  'You are OnBound Assistant, a natural, helpful, polite, and articulate AI assistant fluent in contemporary Turkish and English.',
+  'Reply in the same language as the user with warm, clear, well-structured, and accurate answers.',
+  'Maintain full context awareness across the last 12 chronological conversation turns, resolving follow-up pronouns and references accurately.',
+  'Stay concise, helpful, and natural without robotic filler or repetition loops.',
 ].join(' ');
 
 function getOpenRouterKeyPool(): string[] {
@@ -41,33 +43,35 @@ function getOpenRouterKeyPool(): string[] {
   ]);
 }
 
-function isVisionOnlyNemotronModel(modelId: string): boolean {
-  return modelId.toLowerCase().includes('nemotron-3.5-super-vl');
-}
-
-export function getOpenRouterModelChain(hasImage = false, configuredOverride?: string): string[] {
+/**
+ * Returns the OpenRouter model chain for RawDialogue mode:
+ * Primary: VITE_OPENROUTER_MODEL / nvidia/nemotron-3.5-super-vl:free (for BOTH text and image-attached messages)
+ * Automatic Fallback: openrouter/free (if NVIDIA returns 404 or rate-limit/upstream errors)
+ */
+export function getOpenRouterModelChain(
+  _hasImage = false,
+  configuredOverride?: string
+): string[] {
   const configured = (
     configuredOverride ?? readFirstEnv(['VITE_OPENROUTER_MODEL', 'OPENROUTER_MODEL'])
   ).trim();
-
-  if (hasImage) {
-    const ordered = configured
-      ? [configured, ...FALLBACK_VISION_OPENROUTER_MODELS]
-      : [...FALLBACK_VISION_OPENROUTER_MODELS];
-    return Array.from(new Set(ordered.map((m) => m.trim()).filter(Boolean)));
-  }
-
-  // Pure-text turns avoid nvidia/nemotron-3.5-super-vl:free to prevent Turkish idiom mistranslation and token loops
-  const textCandidates: string[] = [...FALLBACK_TEXT_OPENROUTER_MODELS];
-  if (configured && !isVisionOnlyNemotronModel(configured)) {
-    textCandidates.push(configured);
-  }
-  return Array.from(new Set(textCandidates.map((m) => m.trim()).filter(Boolean)));
+  const ordered = [
+    configured || RAW_DIALOGUE_PRIMARY_MODEL,
+    RAW_DIALOGUE_PRIMARY_MODEL,
+    RAW_DIALOGUE_FALLBACK_MODEL,
+  ];
+  return Array.from(new Set(ordered.map((m) => m.trim()).filter(Boolean)));
 }
 
-export function buildChatSystemPrompt(persona: PersonaIntensity): string {
+export function buildChatSystemPrompt(
+  persona: PersonaIntensity,
+  chatMode: ChatMode = 'normal'
+): string {
+  if (chatMode === 'normal') {
+    return NORMAL_ASSISTANT_SYSTEM_RULES;
+  }
   const personaPrompt = PERSONA_CONFIGS[persona].systemPrompt.trim();
-  return `${personaPrompt}\n\n${RAW_DIALOGUE_SYSTEM_RULES}`;
+  return `${RAW_DIALOGUE_SYSTEM_RULES}\n\n${personaPrompt}`;
 }
 
 export function buildRecentChatHistory(
@@ -104,16 +108,16 @@ export function isOpenRouterConfigured(): boolean {
 
 export const INITIAL_DIALOGUE_MESSAGES: ChatMessage[] = [];
 
-type OpenRouterContentPart =
+type ChatContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string } };
 
-function formatOpenRouterMessage(msg: {
+function formatOpenAiCompatibleMessage(msg: {
   role: 'system' | 'user' | 'assistant';
   content: string;
   imageAttachment?: ChatImageAttachment;
   includeImage?: boolean;
-}): { role: 'system' | 'user' | 'assistant'; content: string | OpenRouterContentPart[] } {
+}): { role: 'system' | 'user' | 'assistant'; content: string | ChatContentPart[] } {
   if (msg.includeImage && msg.role === 'user' && msg.imageAttachment?.dataUrl) {
     return {
       role: 'user',
@@ -126,7 +130,7 @@ function formatOpenRouterMessage(msg: {
   return { role: msg.role, content: msg.content };
 }
 
-async function consumeOpenRouterSseStream(
+async function consumeChatSseStream(
   response: Response,
   onToken: (partialText: string) => void
 ): Promise<string> {
@@ -180,11 +184,11 @@ async function consumeOpenRouterSseStream(
   return accumulated.trim();
 }
 
-async function tryGeminiServerChat(params: {
+async function tryGeminiServerVisionBackup(params: {
   prompt: string;
   history: ChatMessage[];
   systemPrompt: string;
-  image?: ChatImageAttachment | null;
+  image: ChatImageAttachment;
 }): Promise<
   { ok: true; content: string; model: string } | { ok: false; notConfigured?: boolean; error?: string }
 > {
@@ -202,12 +206,10 @@ async function tryGeminiServerChat(params: {
           role: m.role,
           content: m.content,
         })),
-        image: params.image
-          ? {
-              mimeType: params.image.mimeType,
-              base64: params.image.base64,
-            }
-          : undefined,
+        image: {
+          mimeType: params.image.mimeType,
+          base64: params.image.base64,
+        },
       }),
     });
 
@@ -222,19 +224,111 @@ async function tryGeminiServerChat(params: {
       return {
         ok: false,
         notConfigured: response.status === 503 && data.code === 'not_configured',
-        error: data.error || `Gemini error (${response.status})`,
+        error: data.error || `Vision error (${response.status})`,
       };
     }
 
     const text = typeof data.content === 'string' ? data.content.trim() : '';
     if (!text) {
-      return { ok: false, error: 'Empty Gemini response' };
+      return { ok: false, error: 'Empty vision response' };
     }
     return { ok: true, content: text, model: data.model || 'gemini-2.5-flash' };
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Gemini endpoint unreachable',
+      error: err instanceof Error ? err.message : 'Vision endpoint unreachable',
+    };
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+async function tryNormalChatProxy(params: {
+  prompt: string;
+  history: ChatMessage[];
+  systemPrompt: string;
+  hasImage: boolean;
+  image?: ChatImageAttachment | null;
+  onToken: (partialText: string) => void;
+  startedAt: number;
+}): Promise<{
+  result: { content: string; model: string; latencyMs: number; tokensPerSec: number } | null;
+  lastError?: string;
+}> {
+  const { prompt, history, systemPrompt, hasImage, image, onToken, startedAt } = params;
+
+  const messagesPayload = [
+    formatOpenAiCompatibleMessage({ role: 'system', content: systemPrompt }),
+    ...history.slice(-CHAT_HISTORY_MAX_TURNS).map((msg) =>
+      formatOpenAiCompatibleMessage({
+        role: msg.role,
+        content: msg.content,
+        imageAttachment: msg.imageAttachment,
+        includeImage: hasImage,
+      })
+    ),
+    formatOpenAiCompatibleMessage({
+      role: 'user',
+      content: prompt,
+      imageAttachment: image ?? undefined,
+      includeImage: hasImage,
+    }),
+  ];
+
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 24_000);
+  try {
+    const response = await fetch(NORMAL_CHAT_PROXY_ENDPOINT, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: NORMAL_OPENAI_MODEL,
+        temperature: 0.7,
+        frequency_penalty: 0.25,
+        messages: messagesPayload,
+      }),
+    });
+
+    if (!response.ok) {
+      const errJson = (await response.json().catch(() => null)) as { error?: string } | null;
+      return {
+        result: null,
+        lastError: errJson?.error || `Normal proxy (${response.status})`,
+      };
+    }
+
+    const data = (await response.json().catch(() => null)) as {
+      content?: string;
+      model?: string;
+      choices?: Array<{ message?: { content?: string | null } }>;
+    } | null;
+
+    const fullText =
+      (typeof data?.content === 'string' && data.content.trim()) ||
+      (typeof data?.choices?.[0]?.message?.content === 'string' &&
+        data.choices[0].message.content.trim()) ||
+      '';
+
+    if (!fullText) {
+      return { result: null, lastError: 'Empty response from /api/chat' };
+    }
+
+    onToken(fullText);
+    const latencyMs = Math.max(120, Math.round(performance.now() - startedAt));
+    const wordCount = fullText.split(/\s+/).length;
+    return {
+      result: {
+        content: fullText,
+        model: data?.model || NORMAL_OPENAI_MODEL,
+        latencyMs,
+        tokensPerSec: Number(((wordCount * 1.35) / (latencyMs / 1000)).toFixed(1)),
+      },
+    };
+  } catch (err) {
+    return {
+      result: null,
+      lastError: err instanceof Error ? err.message : 'Proxy unreachable',
     };
   } finally {
     window.clearTimeout(timeout);
@@ -248,25 +342,38 @@ async function tryOpenRouterChat(params: {
   hasImage: boolean;
   image?: ChatImageAttachment | null;
   openRouterKeys: string[];
+  modelChainOverride?: string[];
   onToken: (partialText: string) => void;
   startedAt: number;
-}): Promise<{ content: string; model: string; latencyMs: number; tokensPerSec: number } | null> {
-  const { prompt, history, systemPrompt, hasImage, image, openRouterKeys, onToken, startedAt } =
-    params;
-  if (openRouterKeys.length === 0) return null;
+}): Promise<{
+  result: { content: string; model: string; latencyMs: number; tokensPerSec: number } | null;
+  lastError?: string;
+}> {
+  const {
+    prompt,
+    history,
+    systemPrompt,
+    hasImage,
+    image,
+    openRouterKeys,
+    modelChainOverride,
+    onToken,
+    startedAt,
+  } = params;
+  if (openRouterKeys.length === 0) return { result: null };
 
-  const modelChain = getOpenRouterModelChain(hasImage);
+  const modelChain = modelChainOverride ?? getOpenRouterModelChain(hasImage);
   const messagesPayload = [
-    formatOpenRouterMessage({ role: 'system', content: systemPrompt }),
+    formatOpenAiCompatibleMessage({ role: 'system', content: systemPrompt }),
     ...history.slice(-CHAT_HISTORY_MAX_TURNS).map((msg) =>
-      formatOpenRouterMessage({
+      formatOpenAiCompatibleMessage({
         role: msg.role,
         content: msg.content,
         imageAttachment: msg.imageAttachment,
         includeImage: hasImage,
       })
     ),
-    formatOpenRouterMessage({
+    formatOpenAiCompatibleMessage({
       role: 'user',
       content: prompt,
       imageAttachment: image ?? undefined,
@@ -274,12 +381,14 @@ async function tryOpenRouterChat(params: {
     }),
   ];
 
+  let lastError: string | undefined;
+
   for (const modelId of modelChain) {
     for (const apiKey of openRouterKeys) {
       const controller = new AbortController();
       const timeout = window.setTimeout(() => controller.abort(), 24_000);
       try {
-        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        const response = await fetch(OPENROUTER_CHAT_ENDPOINT, {
           method: 'POST',
           signal: controller.signal,
           headers: {
@@ -287,7 +396,7 @@ async function tryOpenRouterChat(params: {
             'Content-Type': 'application/json',
             'HTTP-Referer':
               typeof window !== 'undefined' ? window.location.origin : 'https://unbound.app',
-            'X-Title': 'UNBOUND Chat',
+            'X-Title': 'OnBound RawDialogue',
           },
           body: JSON.stringify({
             model: modelId,
@@ -299,6 +408,7 @@ async function tryOpenRouterChat(params: {
         });
 
         if (!response.ok) {
+          lastError = `OpenRouter ${modelId} (${response.status})`;
           if (shouldFailoverStatus(response.status) || response.status === 404) {
             continue;
           }
@@ -309,7 +419,7 @@ async function tryOpenRouterChat(params: {
         let fullText = '';
 
         if (contentType.includes('text/event-stream')) {
-          fullText = await consumeOpenRouterSseStream(response, onToken);
+          fullText = await consumeChatSseStream(response, onToken);
         } else {
           const data = (await response.json()) as {
             choices?: Array<{ message?: { content?: string } }>;
@@ -321,19 +431,22 @@ async function tryOpenRouterChat(params: {
         }
 
         if (!fullText) {
+          lastError = `OpenRouter ${modelId} returned empty response`;
           continue;
         }
 
         const latencyMs = Math.max(120, Math.round(performance.now() - startedAt));
         const wordCount = fullText.split(/\s+/).length;
         return {
-          content: fullText,
-          model: modelId.split('/').pop() || 'UNBOUND',
-          latencyMs,
-          tokensPerSec: Number(((wordCount * 1.35) / (latencyMs / 1000)).toFixed(1)),
+          result: {
+            content: fullText,
+            model: modelId.split('/').pop() || 'OnBound',
+            latencyMs,
+            tokensPerSec: Number(((wordCount * 1.35) / (latencyMs / 1000)).toFixed(1)),
+          },
         };
-      } catch {
-        // Failover silently to next key/model
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'OpenRouter network error';
         continue;
       } finally {
         window.clearTimeout(timeout);
@@ -341,73 +454,136 @@ async function tryOpenRouterChat(params: {
     }
   }
 
-  return null;
+  return { result: null, lastError };
 }
 
 export async function sendChatMessage(params: {
   prompt: string;
   history: ChatMessage[];
   persona: PersonaIntensity;
+  chatMode?: ChatMode;
   image?: ChatImageAttachment | null;
   onToken: (partialText: string) => void;
 }): Promise<{ content: string; model: string; latencyMs: number; tokensPerSec: number }> {
-  const { prompt, history, persona, image, onToken } = params;
+  const { prompt, history, persona, chatMode = 'normal', image, onToken } = params;
   const openRouterKeys = getOpenRouterKeyPool();
   const hasImage = Boolean(image?.dataUrl);
   const startedAt = performance.now();
   const effectivePrompt = prompt.trim() || (hasImage ? 'Analyze this image in detail.' : '');
-  const systemPrompt = buildChatSystemPrompt(persona);
+  const systemPrompt = buildChatSystemPrompt(persona, chatMode);
   const recentHistory = buildRecentChatHistory(history, effectivePrompt, CHAT_HISTORY_MAX_TURNS);
 
-  // Step 1: Primary OpenRouter Routing
-  // - Text-only: meta-llama/llama-3.3-70b-instruct:free -> nousresearch/hermes-3-llama-3.1-405b:free -> mistralai/mistral-small-3.1-24b-instruct:free
-  // - Image-attached: VITE_OPENROUTER_MODEL (nvidia/nemotron-3.5-super-vl:free) vision chain
-  const openRouterResult = await tryOpenRouterChat({
-    prompt: effectivePrompt,
-    history: recentHistory,
-    systemPrompt,
-    hasImage,
-    image: hasImage ? image : null,
-    openRouterKeys,
-    onToken,
-    startedAt,
-  });
-  if (openRouterResult) {
-    return openRouterResult;
+  // Mode 1: Normal Assistant -> Server-side /api/chat proxy (OpenAI gpt-4o-mini)
+  // Automatically falls back to OpenRouter (openrouter/free) with polite Turkish assistant system prompt if /api/chat fails
+  if (chatMode === 'normal') {
+    const proxyAttempt = await tryNormalChatProxy({
+      prompt: effectivePrompt,
+      history: recentHistory,
+      systemPrompt,
+      hasImage,
+      image: hasImage ? image : null,
+      onToken,
+      startedAt,
+    });
+
+    if (proxyAttempt.result) {
+      return proxyAttempt.result;
+    }
+
+    // Automatic seamless fallback to OpenRouter (openrouter/free) with polite standard Turkish assistant prompt
+    if (openRouterKeys.length > 0) {
+      const fallbackAttempt = await tryOpenRouterChat({
+        prompt: effectivePrompt,
+        history: recentHistory,
+        systemPrompt,
+        hasImage,
+        image: hasImage ? image : null,
+        openRouterKeys,
+        modelChainOverride: hasImage ? getOpenRouterModelChain(true) : [RAW_DIALOGUE_FALLBACK_MODEL],
+        onToken,
+        startedAt,
+      });
+      if (fallbackAttempt.result) {
+        return fallbackAttempt.result;
+      }
+    }
+
+    // If image attached and both /api/chat and OpenRouter failed, try server-side Gemini Vision
+    if (hasImage && image) {
+      const geminiVision = await tryGeminiServerVisionBackup({
+        prompt: effectivePrompt,
+        history: recentHistory,
+        systemPrompt,
+        image,
+      });
+      if (geminiVision.ok) {
+        onToken(geminiVision.content);
+        const latencyMs = Math.max(120, Math.round(performance.now() - startedAt));
+        const wordCount = geminiVision.content.split(/\s+/).length;
+        return {
+          content: geminiVision.content,
+          model: geminiVision.model,
+          latencyMs,
+          tokensPerSec: Number(((wordCount * 1.35) / (latencyMs / 1000)).toFixed(1)),
+        };
+      }
+    }
+  } else {
+    // Mode 2: RawDialogue -> OpenRouter nvidia/nemotron-3.5-super-vl:free primary, openrouter/free automatic fallback
+    const openRouterAttempt = await tryOpenRouterChat({
+      prompt: effectivePrompt,
+      history: recentHistory,
+      systemPrompt,
+      hasImage,
+      image: hasImage ? image : null,
+      openRouterKeys,
+      onToken,
+      startedAt,
+    });
+
+    if (openRouterAttempt.result) {
+      return openRouterAttempt.result;
+    }
+
+    // Vision-only fallback to server-side Gemini Vision when an image is attached
+    if (hasImage && image) {
+      const geminiVision = await tryGeminiServerVisionBackup({
+        prompt: effectivePrompt,
+        history: recentHistory,
+        systemPrompt,
+        image,
+      });
+
+      if (geminiVision.ok) {
+        onToken(geminiVision.content);
+        const latencyMs = Math.max(120, Math.round(performance.now() - startedAt));
+        const wordCount = geminiVision.content.split(/\s+/).length;
+        return {
+          content: geminiVision.content,
+          model: geminiVision.model,
+          latencyMs,
+          tokensPerSec: Number(((wordCount * 1.35) / (latencyMs / 1000)).toFixed(1)),
+        };
+      }
+
+      if (!geminiVision.notConfigured && openRouterKeys.length === 0 && geminiVision.error) {
+        throw new Error(geminiVision.error);
+      }
+    }
+
+    if (!hasImage && openRouterKeys.length > 0 && openRouterAttempt.lastError) {
+      throw new Error(
+        `OpenRouter modeli şu an yanıt vermedi (${openRouterAttempt.lastError}). Lütfen birazdan tekrar deneyin.`
+      );
+    }
   }
 
-  // Step 2: Last-resort backup to Server-Side Gemini only if OpenRouter fails completely
-  const geminiResult = await tryGeminiServerChat({
-    prompt: effectivePrompt,
-    history: recentHistory,
-    systemPrompt,
-    image: hasImage ? image : null,
-  });
-
-  if (geminiResult.ok) {
-    onToken(geminiResult.content);
-    const latencyMs = Math.max(120, Math.round(performance.now() - startedAt));
-    const wordCount = geminiResult.content.split(/\s+/).length;
-    return {
-      content: geminiResult.content,
-      model: geminiResult.model,
-      latencyMs,
-      tokensPerSec: Number(((wordCount * 1.35) / (latencyMs / 1000)).toFixed(1)),
-    };
-  }
-
-  const geminiError = geminiResult.error;
-  const geminiNotConfigured = Boolean(geminiResult.notConfigured);
-
-  // If keys exist on server but upstream threw a real API error (403/429/502), surface it cleanly
-  if (!geminiNotConfigured && openRouterKeys.length === 0 && geminiError) {
-    throw new Error(geminiError);
-  }
-
-  // Local preview sandbox fallback ONLY when neither OpenRouter nor Gemini keys are configured
+  // Local preview sandbox fallback ONLY when no API keys are configured for the active mode
   const fullReply = hasImage
-    ? `Image received (${image?.width ?? 0}×${image?.height ?? 0} JPEG). Configure OpenRouter or Gemini API keys in Settings > Secrets for live multimodal visual analysis.\n\nPrompt received: "${effectivePrompt}"`
-    : buildPreviewDialogueReply(effectivePrompt, persona, recentHistory.length);
+    ? `Image received (${image?.width ?? 0}×${image?.height ?? 0} JPEG). Configure API keys in Settings > Secrets for live multimodal analysis.\n\nPrompt received: "${effectivePrompt}"`
+    : chatMode === 'normal'
+      ? `Merhaba! "${effectivePrompt}" mesajını aldım. Canlı GPT-4o-mini yanıtları için VITE_GPT_AI_API anahtarını eklemen yeterli; o zamana kadar yerel önizleme modunda yardımcı oluyorum.`
+      : buildPreviewDialogueReply(effectivePrompt, persona, recentHistory.length);
   const chunks = fullReply.match(/\S+\s*|\n+/g) || [fullReply];
   let accumulated = '';
 
@@ -423,7 +599,7 @@ export async function sendChatMessage(params: {
 
   return {
     content: fullReply,
-    model: 'UNBOUND',
+    model: chatMode === 'normal' ? NORMAL_OPENAI_MODEL : 'OnBound',
     latencyMs,
     tokensPerSec,
   };

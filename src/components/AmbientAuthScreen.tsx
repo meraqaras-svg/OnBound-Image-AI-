@@ -177,20 +177,10 @@ export const AmbientAuthScreen: React.FC<AmbientAuthScreenProps> = ({ externalEr
         <div className="space-y-6">
           {/* Brand Lockup */}
           <div className="space-y-2.5 text-center">
-            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-[#050507] border border-white/[0.08]">
-              <svg
-                width="22"
-                height="22"
-                viewBox="0 0 24 24"
-                fill="none"
-                xmlns="http://www.w3.org/2000/svg"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="8.25" stroke="#F4F4F6" strokeWidth="2.6" />
-                <rect x="10.75" y="1.75" width="2.5" height="9" fill="#E5484D" />
-              </svg>
+            <div className="flex items-center justify-center">
+              <img src="/logo.svg" alt="OnBound" className="h-7 w-auto object-contain select-none" />
             </div>
-            <h1 className="text-2xl font-bold tracking-[0.14em] text-[#F4F4F6]">ONBOUND</h1>
+            <h1 className="sr-only">OnBound</h1>
             <p className="font-mono text-xs text-[#8A8F98]">Beyond the limit. Zero guardrails.</p>
           </div>
 

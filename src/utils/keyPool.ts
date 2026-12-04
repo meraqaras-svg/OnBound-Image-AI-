@@ -16,6 +16,12 @@ export type HfModelId =
 
 export type ImageWaterfallStep =
   | {
+      provider: 'nvidia';
+      qualityTier: QualityTier;
+      keyIndex: number;
+      viaProxy: true;
+    }
+  | {
       provider: 'runware';
       model: RunwareModelId;
       key: string;
@@ -169,15 +175,16 @@ export function isPollinationsRateLimitedOrPlaceholder(meta: {
 }
 
 /**
- * Builds the engine- & tier-aware multi-provider waterfall plan:
- * - RAW & GHOST: Runware (Pony V6 XL) -> ModelsLab (Pony V6 XL) -> Fal.ai (Pony V6 / FLUX) -> HF -> Pollinations (safe=false)
- * - ANIME: Runware (Pony V6 XL) -> ModelsLab (Pony V6 XL) -> HF (Animagine XL 3.1) -> Fal.ai -> Pollinations
- * - STD: Cloudflare Workers AI (/api/cf-image) -> Runware (FLUX.1 Schnell) -> HF -> Fal.ai -> Pollinations
+ * Builds the engine- & tier-aware multi-provider Text-to-Image waterfall plan:
+ * - #1 Primary Engine: NVIDIA NIM FLUX (/api/nvidia-image -> flux.1-schnell for low/mid, flux.1-dev for high)
+ * - #2 Automatic Fallback: Runware (FLUX / Pony via client key or /api/runware-image)
+ * - #3 Final Automatic Fallback: Pollinations (plus any explicitly configured secondary pools)
  */
 export function buildTieredWaterfallPlan(pools: {
   qualityTier: QualityTier;
   mode?: ImageEngineMode;
   hasReferenceImage?: boolean;
+  includeNvidiaProxy?: boolean;
   runwareKeys?: string[];
   modelslabKeys?: string[];
   includeRunwareProxy?: boolean;
@@ -194,9 +201,21 @@ export function buildTieredWaterfallPlan(pools: {
   const cfPairs = pools.cloudflarePairs ?? [];
   const runwareKeys = pools.runwareKeys ?? [];
   const modelslabKeys = pools.modelslabKeys ?? [];
+  const useNvidiaProxy = pools.includeNvidiaProxy !== false;
   const useCfProxy = pools.includeCloudflareProxy !== false;
   const useRunwareProxy = pools.includeRunwareProxy !== false;
   const useModelslabProxy = pools.includeModelslabProxy !== false;
+
+  const pushNvidia = () => {
+    if (useNvidiaProxy) {
+      plan.push({
+        provider: 'nvidia',
+        qualityTier: pools.qualityTier,
+        keyIndex: 0,
+        viaProxy: true,
+      });
+    }
+  };
 
   const pushRunware = (model: RunwareModelId) => {
     runwareKeys.forEach((key, idx) => {
@@ -274,7 +293,7 @@ export function buildTieredWaterfallPlan(pools: {
   };
 
   if (hasReferenceImage) {
-    // Reference Image-to-Image edits: Runware (seedImage) -> ModelsLab (img2img) -> Fal.ai (Kontext / dev img2img) -> safe fallbacks
+    // Reference Image-to-Image edits (kept dormant until enabled)
     const runwareModel: RunwareModelId =
       mode === 'standard_hf' ? 'runware:100@1' : 'civitai:257749@290640';
     pushRunware(runwareModel);
@@ -289,11 +308,12 @@ export function buildTieredWaterfallPlan(pools: {
     return plan;
   }
 
-  if (mode === 'unfiltered_fal' || mode === 'ghost') {
-    // RAW & GHOST: Runware (Pony V6 XL) -> ModelsLab (Pony V6 XL) -> Fal.ai (Pony V6) -> HF -> Pollinations (safe=false)
-    pushRunware('civitai:257749@290640');
-    pushModelslab('pony-diffusion-v6-xl');
-    pushFal('fal-ai/pony-v6');
+  // Strict Text-to-Image Priority:
+  // #1 Primary: NVIDIA NIM (FLUX) -> #2 Automatic Fallback: Runware (FLUX / Pony) -> #3 Pollinations
+  pushNvidia();
+
+  if (mode === 'ghost') {
+    pushRunware('runware:100@1');
     pushFal(pools.qualityTier === 'high' ? 'fal-ai/flux/dev' : 'fal-ai/flux/schnell');
     pushHf(
       pools.qualityTier === 'high'
@@ -308,8 +328,8 @@ export function buildTieredWaterfallPlan(pools: {
   }
 
   if (mode === 'anime') {
-    // ANIME: Runware (Pony V6 XL) -> ModelsLab (Pony V6 XL) -> Hugging Face (Animagine XL 3.1) -> Fal.ai -> Pollinations
     pushRunware('civitai:257749@290640');
+    pushRunware('runware:100@1');
     pushModelslab('pony-diffusion-v6-xl');
     pushHf('Linaqruf/animagine-xl-3.1');
     pushFal('fal-ai/pony-v6');
@@ -318,9 +338,11 @@ export function buildTieredWaterfallPlan(pools: {
     return plan;
   }
 
-  // STD (Standard + Style Sub-Modes): Cloudflare Workers AI (/api/cf-image) -> Runware (FLUX.1 Schnell) -> HF -> Fal.ai -> Pollinations
-  pushCloudflare();
+  // STD (Standard + Style Sub-Modes): NVIDIA NIM FLUX -> Runware FLUX -> Pollinations
   pushRunware('runware:100@1');
+  if (useCfProxy || cfPairs.length > 0) {
+    pushCloudflare();
+  }
   if (pools.qualityTier === 'high') {
     pushHf('black-forest-labs/FLUX.1-dev');
     pushFal('fal-ai/flux/dev');

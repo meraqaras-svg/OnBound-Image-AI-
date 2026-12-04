@@ -29,13 +29,13 @@ import {
   applyStyleAndEnginePrompt,
   buildNegativePrompt,
   getEngineDisplayLabel,
-  isUnfilteredEngine,
   smartEnhanceImagePrompt,
 } from '../utils/promptQuality';
 
 export { smartEnhanceImagePrompt };
 
-export const RETRY_WINDOW_MS = 30_000;
+export const NVIDIA_NIM_TIMEOUT_MS = 45_000;
+export const RETRY_WINDOW_MS = 75_000;
 export const SERVER_BUSY_TIMEOUT_MESSAGE = 'Sunucu yoğundu, lütfen tekrar deneyin.';
 export const LOW_TIER_QUEUE_BUSY_MESSAGE = 'Şu an sunucu yoğun, isteğiniz gerçekleştirilemiyor.';
 
@@ -50,10 +50,10 @@ export const INITIAL_STUDIO_GALLERY: GeneratedArtwork[] = [
     aspectRatio: '16:9',
     width: 1344,
     height: 768,
-    engine: 'unfiltered_fal',
+    engine: 'standard_hf',
     qualityTier: 'high',
-    model: 'PONY V6 · HIGH',
-    safetyOff: true,
+    model: 'FLUX · HIGH',
+    safetyOff: false,
     seed: 841920441,
     latencyMs: 2140,
     createdAt: new Date(Date.now() - 1000 * 60 * 14).toISOString(),
@@ -126,16 +126,151 @@ export function buildPollinationsImageUrl(
   enhancedPrompt: string,
   width: number,
   height: number,
-  isRaw: boolean,
   seed: number = Date.now(),
   pollinationsKey?: string | null,
   model: 'flux' | 'flux-realism' = 'flux'
 ): string {
   const safeSeed = normalizePollinationsSeed(seed);
   if (pollinationsKey) {
-    return `https://gen.pollinations.ai/image/${encodeURIComponent(enhancedPrompt)}?model=${model}&width=${width}&height=${height}&nologo=true&enhance=true&safe=${isRaw ? 'false' : 'true'}&seed=${safeSeed}&key=${encodeURIComponent(pollinationsKey)}`;
+    return `https://gen.pollinations.ai/image/${encodeURIComponent(enhancedPrompt)}?model=${model}&width=${width}&height=${height}&nologo=true&enhance=true&safe=true&seed=${safeSeed}&key=${encodeURIComponent(pollinationsKey)}`;
   }
-  return `https://image.pollinations.ai/prompt/${encodeURIComponent(enhancedPrompt)}?model=${model}&width=${width}&height=${height}&nologo=true&enhance=true&safe=${isRaw ? 'false' : 'true'}&seed=${safeSeed}`;
+  return `https://image.pollinations.ai/prompt/${encodeURIComponent(enhancedPrompt)}?model=${model}&width=${width}&height=${height}&nologo=true&enhance=true&safe=true&seed=${safeSeed}`;
+}
+
+export const NVIDIA_NIM_SCHNELL_ENDPOINT =
+  'https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell';
+export const NVIDIA_NIM_DEV_ENDPOINT =
+  'https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-dev';
+export const NVIDIA_IMAGE_PROXY_ENDPOINT = '/api/nvidia-image';
+
+export function resolveNvidiaNimEndpoint(qualityTier: QualityTier): string {
+  return qualityTier === 'high' ? NVIDIA_NIM_DEV_ENDPOINT : NVIDIA_NIM_SCHNELL_ENDPOINT;
+}
+
+export function buildNvidiaNimRequestBody(params: {
+  prompt: string;
+  width: number;
+  height: number;
+  qualityTier: QualityTier;
+}): Record<string, unknown> {
+  if (params.qualityTier === 'high') {
+    return {
+      prompt: params.prompt,
+      mode: 'base',
+      cfg_scale: 3.5,
+      width: params.width,
+      height: params.height,
+      steps: 30,
+    };
+  }
+  return {
+    prompt: params.prompt,
+    width: params.width,
+    height: params.height,
+    steps: 4,
+  };
+}
+
+/**
+ * Determines whether an NVIDIA NIM fetch error should skip retrying additional
+ * NVIDIA keys / passes and immediately fall back to Runware (FLUX).
+ * Matches AbortError (45s timeout) and browser CORS / network failures (TypeError: Failed to fetch).
+ */
+export function isNvidiaImmediateFallbackError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+  const msg = err.message.toLowerCase();
+  if (
+    err instanceof TypeError ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('aborted') ||
+    msg.includes('timed out')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detects when `/api/nvidia-image` returned an HTML document (e.g. AI Studio static
+ * preview SPA fallback where serverless `/api` routes are not mounted) instead of JSON.
+ */
+export function isHtmlProxyResponse(contentType: string, rawBody: string = ''): boolean {
+  if (contentType.toLowerCase().includes('text/html')) return true;
+  const trimmed = rawBody.trimStart().toLowerCase();
+  return trimmed.startsWith('<!doctype') || trimmed.startsWith('<html');
+}
+
+function detectBase64ImageMime(cleanBase64: string): string {
+  if (cleanBase64.startsWith('iVBOR')) return 'image/png';
+  if (cleanBase64.startsWith('UklGR')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+function normalizeBase64ToDataUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('data:image/')) return trimmed;
+  const clean = trimmed.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/=]{16,}$/.test(clean)) return null;
+  return `data:${detectBase64ImageMime(clean)};base64,${clean}`;
+}
+
+export function parseNvidiaImageResponse(
+  payload: unknown
+): { imageUrl: string; seed?: number } | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const record = payload as {
+    imageUrl?: unknown;
+    image?: unknown;
+    seed?: unknown;
+    artifacts?: Array<{ base64?: unknown; seed?: unknown }>;
+    data?: Array<{ b64_json?: unknown; url?: unknown }>;
+  };
+
+  const firstArtifact = Array.isArray(record.artifacts) ? record.artifacts[0] : undefined;
+  const firstData = Array.isArray(record.data) ? record.data[0] : undefined;
+  const resolvedSeed =
+    typeof firstArtifact?.seed === 'number'
+      ? firstArtifact.seed
+      : typeof record.seed === 'number'
+        ? record.seed
+        : undefined;
+
+  if (typeof record.imageUrl === 'string' && record.imageUrl.trim()) {
+    const trimmed = record.imageUrl.trim();
+    if (trimmed.startsWith('data:image/') || /^https?:\/\//i.test(trimmed)) {
+      return { imageUrl: trimmed, seed: resolvedSeed };
+    }
+  }
+
+  const rawBase64 =
+    (typeof record.image === 'string' && record.image.trim()) ||
+    (typeof firstArtifact?.base64 === 'string' && firstArtifact.base64.trim()) ||
+    (typeof firstData?.b64_json === 'string' && firstData.b64_json.trim()) ||
+    '';
+
+  if (rawBase64) {
+    const dataUrl = normalizeBase64ToDataUrl(rawBase64);
+    if (dataUrl) {
+      return { imageUrl: dataUrl, seed: resolvedSeed };
+    }
+  }
+
+  const rawUrl = typeof firstData?.url === 'string' ? firstData.url.trim() : '';
+  if (rawUrl && (/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith('data:image/'))) {
+    return { imageUrl: rawUrl, seed: resolvedSeed };
+  }
+
+  return null;
+}
+
+function getNvidiaDirectSchnellKey(): string {
+  return (
+    readEnvKeyPool(['VITE_NVIDIA_FLUX_SCHNELL_KEY', 'VITE_NVIDIA_API_KEY'])[0] ?? ''
+  );
 }
 
 function getRunwareKeyPool(): string[] {
@@ -360,6 +495,304 @@ interface ProviderImageResult {
   modelLabel?: string;
 }
 
+async function tryNvidiaDirectClient(
+  finalPrompt: string,
+  spec: (typeof ASPECT_RATIO_SPECS)[AspectRatio],
+  deadlineMs: number,
+  fallbackSeed: number
+): Promise<
+  | { status: 'ok'; result: ProviderImageResult }
+  | { status: 'error'; reason: string; terminal: boolean }
+> {
+  const apiKey = getNvidiaDirectSchnellKey();
+  if (!apiKey) {
+    return {
+      status: 'error',
+      reason: 'Proxy returned HTML and VITE_NVIDIA_FLUX_SCHNELL_KEY is not configured',
+      terminal: true,
+    };
+  }
+
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 250) {
+    return {
+      status: 'error',
+      reason: 'Generation deadline exhausted before direct NVIDIA NIM request',
+      terminal: true,
+    };
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = Math.min(remaining, NVIDIA_NIM_TIMEOUT_MS);
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(NVIDIA_NIM_SCHNELL_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        prompt: finalPrompt,
+        width: spec.width,
+        height: spec.height,
+        steps: 4,
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    const reason =
+      err instanceof Error
+        ? err.name === 'AbortError'
+          ? `Direct NVIDIA NIM request timed out after ${Math.round(timeoutMs / 1000)}s`
+          : err.message
+        : 'Network/CORS error contacting NVIDIA NIM directly';
+    return {
+      status: 'error',
+      reason,
+      terminal: isNvidiaImmediateFallbackError(err) || true,
+    };
+  } finally {
+    window.clearTimeout(timeout);
+  }
+
+  if (!response.ok) {
+    const rawErr = await response.text().catch(() => '');
+    const snippet = rawErr.trim().slice(0, 300);
+    return {
+      status: 'error',
+      reason: snippet ? `Direct NVIDIA NIM HTTP ${response.status} — ${snippet}` : `Direct NVIDIA NIM HTTP ${response.status}`,
+      terminal: true,
+    };
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.startsWith('image/')) {
+    try {
+      const blob = await response.blob();
+      if (blob.size < 4096) {
+        return {
+          status: 'error',
+          reason: `Direct NVIDIA NIM returned undersized image (${blob.size} bytes)`,
+          terminal: true,
+        };
+      }
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () =>
+          typeof reader.result === 'string'
+            ? resolve(reader.result)
+            : reject(new Error('Failed to encode NVIDIA image blob'));
+        reader.onerror = () => reject(new Error('Failed to read NVIDIA image blob'));
+        reader.readAsDataURL(blob);
+      });
+      return {
+        status: 'ok',
+        result: {
+          imageUrl: dataUrl,
+          width: spec.width,
+          height: spec.height,
+          seed: fallbackSeed,
+          modelLabel: 'NVIDIA NIM • FLUX',
+        },
+      };
+    } catch (err) {
+      return {
+        status: 'error',
+        reason: err instanceof Error ? err.message : 'Failed to decode direct NVIDIA NIM image',
+        terminal: true,
+      };
+    }
+  }
+
+  try {
+    const rawText = await response.text();
+    const data = JSON.parse(rawText) as {
+      imageUrl?: string;
+      image?: string;
+      width?: number;
+      height?: number;
+      seed?: number;
+      artifacts?: Array<{ base64?: string; seed?: number }>;
+      data?: Array<{ b64_json?: string; url?: string }>;
+    };
+    const parsed = parseNvidiaImageResponse(data);
+    if (!parsed?.imageUrl) {
+      return {
+        status: 'error',
+        reason: 'Direct NVIDIA NIM returned 200 OK without image or artifacts[0].base64',
+        terminal: true,
+      };
+    }
+    return {
+      status: 'ok',
+      result: {
+        imageUrl: parsed.imageUrl,
+        width: data.width ?? spec.width,
+        height: data.height ?? spec.height,
+        seed: parsed.seed ?? fallbackSeed,
+        modelLabel: 'NVIDIA NIM • FLUX',
+      },
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      reason: err instanceof Error ? err.message : 'Failed to parse direct NVIDIA NIM JSON response',
+      terminal: true,
+    };
+  }
+}
+
+async function tryNvidiaProxy(
+  finalPrompt: string,
+  spec: (typeof ASPECT_RATIO_SPECS)[AspectRatio],
+  qualityTier: QualityTier,
+  deadlineMs: number
+): Promise<
+  | { status: 'ok'; result: ProviderImageResult }
+  | { status: 'error'; reason: string; terminal: boolean }
+> {
+  if (typeof window === 'undefined') {
+    return { status: 'error', reason: 'Server proxy unavailable outside browser', terminal: true };
+  }
+
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 250) {
+    return { status: 'error', reason: 'Generation deadline exhausted before request', terminal: true };
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = Math.min(remaining, NVIDIA_NIM_TIMEOUT_MS);
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  const fallbackSeed = normalizePollinationsSeed(Date.now());
+
+  let response: Response;
+  try {
+    response = await fetch(NVIDIA_IMAGE_PROXY_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: finalPrompt,
+        width: spec.width,
+        height: spec.height,
+        qualityTier,
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    const isImmediateFallback = isNvidiaImmediateFallbackError(err);
+    const reason =
+      err instanceof Error
+        ? err.name === 'AbortError'
+          ? `Request timed out after ${Math.round(timeoutMs / 1000)}s`
+          : err.message
+        : 'Network error contacting /api/nvidia-image';
+    // Skip any further NVIDIA retries on AbortError or CORS/network TypeError (Failed to fetch)
+    // and fall back immediately to Runware (FLUX).
+    return { status: 'error', reason, terminal: isImmediateFallback };
+  } finally {
+    window.clearTimeout(timeout);
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+  if (!response.ok) {
+    let errorDetail = `HTTP ${response.status}`;
+    let isTerminal =
+      response.status === 401 ||
+      response.status === 403 ||
+      response.status === 404 ||
+      response.status === 405 ||
+      response.status === 408 ||
+      response.status === 429 ||
+      response.status === 503 ||
+      response.status === 504;
+
+    try {
+      const rawText = await response.text();
+      if (isHtmlProxyResponse(contentType, rawText)) {
+        // Static preview returned HTML instead of JSON: retry directly against NVIDIA NIM flux.1-schnell
+        return tryNvidiaDirectClient(finalPrompt, spec, deadlineMs, fallbackSeed);
+      }
+      if (rawText.trim()) {
+        try {
+          const parsed = JSON.parse(rawText) as {
+            error?: unknown;
+            message?: unknown;
+            code?: unknown;
+            skipRetry?: unknown;
+          };
+          const msg =
+            (typeof parsed.error === 'string' && parsed.error.trim()) ||
+            (typeof parsed.message === 'string' && parsed.message.trim()) ||
+            rawText.trim().slice(0, 300);
+          errorDetail = `HTTP ${response.status} — ${msg}`;
+          if (parsed.code === 'not_configured' || parsed.skipRetry === true) {
+            isTerminal = true;
+          }
+        } catch {
+          errorDetail = `HTTP ${response.status} — ${rawText.trim().slice(0, 300)}`;
+        }
+      }
+    } catch {
+      if (isHtmlProxyResponse(contentType)) {
+        return tryNvidiaDirectClient(finalPrompt, spec, deadlineMs, fallbackSeed);
+      }
+      // Keep status-only detail
+    }
+    return { status: 'error', reason: errorDetail, terminal: isTerminal };
+  }
+
+  if (isHtmlProxyResponse(contentType)) {
+    return tryNvidiaDirectClient(finalPrompt, spec, deadlineMs, fallbackSeed);
+  }
+
+  try {
+    const rawText = await response.text();
+    if (isHtmlProxyResponse(contentType, rawText)) {
+      return tryNvidiaDirectClient(finalPrompt, spec, deadlineMs, fallbackSeed);
+    }
+
+    const data = JSON.parse(rawText) as {
+      imageUrl?: string;
+      image?: string;
+      width?: number;
+      height?: number;
+      seed?: number;
+      artifacts?: Array<{ base64?: string; seed?: number }>;
+      data?: Array<{ b64_json?: string; url?: string }>;
+    };
+    const parsed = parseNvidiaImageResponse(data);
+    if (!parsed?.imageUrl) {
+      return {
+        status: 'error',
+        reason: 'Proxy returned 200 OK without image or artifacts[0].base64',
+        terminal: false,
+      };
+    }
+
+    return {
+      status: 'ok',
+      result: {
+        imageUrl: parsed.imageUrl,
+        width: data.width ?? spec.width,
+        height: data.height ?? spec.height,
+        seed: parsed.seed ?? fallbackSeed,
+        modelLabel: 'NVIDIA NIM • FLUX',
+      },
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      reason: err instanceof Error ? err.message : 'Failed to parse /api/nvidia-image JSON response',
+      terminal: false,
+    };
+  }
+}
+
 async function tryRunwareDirect(
   apiKey: string,
   selectedModel: RunwareModelId,
@@ -369,7 +802,7 @@ async function tryRunwareDirect(
   deadlineMs: number,
   options?: { seedImage?: string; strength?: number; checkNSFW?: boolean }
 ): Promise<ProviderImageResult | null> {
-  const steps = selectedModel === 'runware:100@1' ? (options?.seedImage ? 12 : 4) : 28;
+  const steps = 30;
   const task: Record<string, unknown> = {
     taskType: 'imageInference',
     taskUUID: createTaskUuid(),
@@ -390,7 +823,7 @@ async function tryRunwareDirect(
     task.strength = options.strength ?? 0.68;
   }
 
-  const response = await fetchWithDeadline(
+  let response = await fetchWithDeadline(
     'https://api.runware.ai/v1',
     {
       method: 'POST',
@@ -402,6 +835,28 @@ async function tryRunwareDirect(
     },
     deadlineMs
   );
+
+  // If FLUX Schnell rejects 30 steps or negativePrompt, automatically retry with Schnell-compatible params
+  if (response && (response.status === 400 || response.status === 422) && selectedModel === 'runware:100@1') {
+    const retryTask: Record<string, unknown> = {
+      ...task,
+      taskUUID: createTaskUuid(),
+      steps: 8,
+    };
+    delete retryTask.negativePrompt;
+    response = await fetchWithDeadline(
+      'https://api.runware.ai/v1',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify([retryTask]),
+      },
+      deadlineMs
+    );
+  }
 
   if (!response || !response.ok) return null;
 
@@ -421,7 +876,7 @@ async function tryRunwareDirect(
         ? 'RUNWARE · IMG2IMG'
         : selectedModel === 'runware:100@1'
           ? 'RUNWARE · FLUX'
-          : 'RUNWARE · PONY V6',
+          : 'RUNWARE · PONY',
     };
   } catch {
     return null;
@@ -438,7 +893,7 @@ async function tryRunwareProxy(
 ): Promise<ProviderImageResult | null> {
   if (typeof window === 'undefined') return null;
 
-  const steps = selectedModel === 'runware:100@1' ? (options?.seedImage ? 12 : 4) : 28;
+  const steps = 30;
   const response = await fetchWithDeadline(
     '/api/runware-image',
     {
@@ -480,7 +935,7 @@ async function tryRunwareProxy(
         ? 'RUNWARE · IMG2IMG'
         : selectedModel === 'runware:100@1'
           ? 'RUNWARE · FLUX'
-          : 'RUNWARE · PONY V6',
+          : 'RUNWARE · PONY',
     };
   } catch {
     return null;
@@ -508,7 +963,7 @@ async function tryModelslabProxy(
         negative_prompt: negativePrompt,
         width: String(spec.width),
         height: String(spec.height),
-        num_inference_steps: '28',
+        num_inference_steps: '30',
         guidance_scale: 7.5,
         init_image: options?.initImage,
         strength: options?.initImage ? (options.strength ?? 0.68) : undefined,
@@ -532,7 +987,7 @@ async function tryModelslabProxy(
         width: data.width ?? spec.width,
         height: data.height ?? spec.height,
         seed: normalizePollinationsSeed(Date.now()),
-        modelLabel: options?.initImage ? 'MODELSLAB · IMG2IMG' : 'MODELSLAB · PONY V6',
+        modelLabel: options?.initImage ? 'MODELSLAB · IMG2IMG' : 'MODELSLAB',
       },
     };
   } catch {
@@ -561,7 +1016,7 @@ async function tryModelslabDirect(
     width: String(spec.width),
     height: String(spec.height),
     samples: '1',
-    num_inference_steps: '28',
+    num_inference_steps: '30',
     safety_checker: options?.forceSafeMode ? 'yes' : 'no',
     enhance_prompt: 'yes',
     guidance_scale: 7.5,
@@ -598,7 +1053,7 @@ async function tryModelslabDirect(
       width: spec.width,
       height: spec.height,
       seed: normalizePollinationsSeed(Date.now()),
-      modelLabel: options?.initImage ? 'MODELSLAB · IMG2IMG' : 'MODELSLAB · PONY V6',
+      modelLabel: options?.initImage ? 'MODELSLAB · IMG2IMG' : 'MODELSLAB',
     };
   } catch {
     return null;
@@ -622,6 +1077,8 @@ async function tryCloudflareProxy(
       body: JSON.stringify({
         prompt: enhancedPrompt,
         num_steps: 8,
+        width: spec.width,
+        height: spec.height,
       }),
     },
     deadlineMs
@@ -643,6 +1100,7 @@ async function tryCloudflareProxy(
           width: spec.width,
           height: spec.height,
           seed: normalizePollinationsSeed(Date.now()),
+          modelLabel: 'CF · FLUX',
         },
       };
     }
@@ -663,6 +1121,7 @@ async function tryCloudflareProxy(
         width: spec.width,
         height: spec.height,
         seed: normalizePollinationsSeed(Date.now()),
+        modelLabel: 'CF · FLUX',
       },
     };
   } catch {
@@ -676,8 +1135,9 @@ async function tryCloudflarePairDirect(
   spec: (typeof ASPECT_RATIO_SPECS)[AspectRatio],
   deadlineMs: number
 ): Promise<ProviderImageResult | null> {
-  const response = await fetchWithDeadline(
-    `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(pair.accountId)}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(pair.accountId)}/ai/run/@cf/black-forest-labs/flux-1-schnell`;
+  let response = await fetchWithDeadline(
+    endpoint,
     {
       method: 'POST',
       headers: {
@@ -687,10 +1147,30 @@ async function tryCloudflarePairDirect(
       body: JSON.stringify({
         prompt: enhancedPrompt,
         num_steps: 8,
+        width: spec.width,
+        height: spec.height,
       }),
     },
     deadlineMs
   );
+
+  if (response && (response.status === 400 || response.status === 422)) {
+    response = await fetchWithDeadline(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${pair.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          prompt: enhancedPrompt,
+          num_steps: 8,
+        }),
+      },
+      deadlineMs
+    );
+  }
 
   if (!response || !response.ok) return null;
 
@@ -704,6 +1184,7 @@ async function tryCloudflarePairDirect(
         width: spec.width,
         height: spec.height,
         seed: normalizePollinationsSeed(Date.now()),
+        modelLabel: 'CF · FLUX',
       };
     }
 
@@ -716,6 +1197,7 @@ async function tryCloudflarePairDirect(
       width: spec.width,
       height: spec.height,
       seed: normalizePollinationsSeed(Date.now()),
+      modelLabel: 'CF · FLUX',
     };
   } catch {
     return null;
@@ -728,11 +1210,10 @@ async function tryFalModel(
   enhancedPrompt: string,
   negativePrompt: string,
   spec: (typeof ASPECT_RATIO_SPECS)[AspectRatio],
-  isRaw: boolean,
   deadlineMs: number,
   options?: { referenceImageUrl?: string; strength?: number; forceSafeMode?: boolean }
 ): Promise<ProviderImageResult | null> {
-  const safeEnabled = Boolean(options?.forceSafeMode) || !isRaw;
+  const safeEnabled = true;
 
   if (options?.referenceImageUrl) {
     const img2imgCandidates: Array<{ endpoint: string; payload: Record<string, unknown>; label: string }> = [
@@ -800,7 +1281,7 @@ async function tryFalModel(
     prompt: enhancedPrompt,
     image_size:
       isDev || isPony ? { width: spec.width, height: spec.height } : spec.falImageSize,
-    num_inference_steps: isPony || isDev ? 28 : 4,
+    num_inference_steps: isPony || isDev ? 30 : 4,
     enable_safety_checker: safeEnabled,
   };
   if (isPony) {
@@ -838,7 +1319,7 @@ async function tryFalModel(
       width: first.width ?? spec.width,
       height: first.height ?? spec.height,
       seed: data.seed ?? normalizePollinationsSeed(Date.now()),
-      modelLabel: isPony ? 'FAL · PONY V6' : undefined,
+      modelLabel: isPony ? 'FAL · PONY' : 'FAL',
     };
   } catch {
     return null;
@@ -913,7 +1394,6 @@ async function tryPollinationsStep(
   model: 'flux' | 'flux-realism',
   enhancedPrompt: string,
   spec: (typeof ASPECT_RATIO_SPECS)[AspectRatio],
-  isRaw: boolean,
   deadlineMs: number
 ): Promise<ProviderImageResult | null> {
   const seed = normalizePollinationsSeed(Date.now());
@@ -921,7 +1401,6 @@ async function tryPollinationsStep(
     enhancedPrompt,
     spec.width,
     spec.height,
-    isRaw,
     seed,
     pollinationsKey,
     model
@@ -964,6 +1443,7 @@ async function tryPollinationsStep(
       width: spec.width,
       height: spec.height,
       seed,
+      modelLabel: 'POLLINATIONS',
     };
   } catch {
     return null;
@@ -1003,7 +1483,6 @@ export async function generateDualEngineImage(params: {
   // When forceSafeMode is enforced (e.g. Superadmin celebrity reference), strictly downgrade to safe STD guardrails
   const effectiveEngine: ImageEngineMode = forceSafeMode ? 'standard_hf' : engine;
   const spec = ASPECT_RATIO_SPECS[aspectRatio];
-  const isRaw = forceSafeMode ? false : isUnfilteredEngine(effectiveEngine);
   const isGhost = forceSafeMode ? false : effectiveEngine === 'ghost';
   const engineLabel = forceSafeMode ? 'SAFE' : getEngineDisplayLabel(effectiveEngine);
   const startedAtMs = Date.now();
@@ -1018,18 +1497,21 @@ export async function generateDualEngineImage(params: {
   });
   const negativePrompt = buildNegativePrompt(effectiveEngine);
   const effectiveWasEnhanced = params.wasEnhanced || finalPrompt !== originalPrompt;
-  const referenceDataUrl = referenceImage?.dataUrl || undefined;
+  // Strictly Text-to-Image mode (do not enable Image-to-Image reference workflow)
+  const referenceDataUrl: string | undefined = undefined;
+  void referenceImage;
 
   const plan = buildTieredWaterfallPlan({
     qualityTier,
     mode: effectiveEngine,
-    hasReferenceImage: Boolean(referenceDataUrl),
+    hasReferenceImage: false,
+    includeNvidiaProxy: true,
     runwareKeys: getRunwareKeyPool(),
     modelslabKeys: getModelslabKeyPool(),
     includeRunwareProxy: true,
-    includeModelslabProxy: true,
+    includeModelslabProxy: false,
     cloudflarePairs: getCloudflareAccountPool(),
-    includeCloudflareProxy: true,
+    includeCloudflareProxy: false,
     falKeys: getFalKeyPool(),
     hfKeys: getHfKeyPool(),
     pollinationsKeys: getPollinationsKeyPool(),
@@ -1051,9 +1533,9 @@ export async function generateDualEngineImage(params: {
     });
   };
 
-  emitProgress(referenceDataUrl ? 'Editing reference' : 'Creating image');
+  emitProgress('Creating image');
   const progressTimer = window.setInterval(() => {
-    emitProgress(referenceDataUrl ? 'Editing reference' : 'Creating image');
+    emitProgress('Creating image');
   }, 300);
 
   try {
@@ -1065,8 +1547,10 @@ export async function generateDualEngineImage(params: {
 
     let pass = 0;
     let lowTierContentionCount = 0;
+    let nvidiaDisabled = false;
+    let nvidiaFallbackLogged = false;
 
-    // 30-second relentless retry loop across the engine- & tier-mapped waterfall
+    // 30-second relentless retry loop across the Text-to-Image waterfall (NVIDIA NIM FLUX #1 -> Runware #2 -> Pollinations #3)
     while (Date.now() < deadlineMs) {
       let cfProxyExhaustedThisPass = false;
       let modelslabProxyExhaustedThisPass = false;
@@ -1076,7 +1560,22 @@ export async function generateDualEngineImage(params: {
 
         let result: ProviderImageResult | null = null;
 
-        if (step.provider === 'runware') {
+        if (step.provider === 'nvidia') {
+          if (!nvidiaDisabled) {
+            const proxyRes = await tryNvidiaProxy(finalPrompt, spec, step.qualityTier, deadlineMs);
+            if (proxyRes.status === 'ok') {
+              result = proxyRes.result;
+            } else {
+              if (!nvidiaFallbackLogged) {
+                console.warn('[NVIDIA NIM Fallback Reason]:', proxyRes.reason);
+                nvidiaFallbackLogged = true;
+              }
+              if (proxyRes.terminal) {
+                nvidiaDisabled = true;
+              }
+            }
+          }
+        } else if (step.provider === 'runware') {
           const runwareOpts = {
             seedImage: referenceDataUrl,
             strength: 0.68,
@@ -1156,7 +1655,6 @@ export async function generateDualEngineImage(params: {
             finalPrompt,
             negativePrompt,
             spec,
-            isRaw,
             deadlineMs,
             {
               referenceImageUrl: referenceDataUrl,
@@ -1172,7 +1670,6 @@ export async function generateDualEngineImage(params: {
             step.model,
             finalPrompt,
             spec,
-            isRaw,
             deadlineMs
           );
         }
@@ -1199,7 +1696,7 @@ export async function generateDualEngineImage(params: {
             isGhost,
             qualityTier,
             model: result.modelLabel || `${engineLabel} · ${qualityTier.toUpperCase()}`,
-            safetyOff: isRaw,
+            safetyOff: false,
             seed: result.seed,
             latencyMs: Math.round(Date.now() - startedAtMs),
             createdAt: new Date().toISOString(),

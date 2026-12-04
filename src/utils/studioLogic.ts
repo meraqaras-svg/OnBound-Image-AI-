@@ -74,8 +74,8 @@ export const ASPECT_RATIO_SPECS: Record<AspectRatio, AspectRatioSpec> = {
   '9:16': {
     id: '9:16',
     label: '9:16',
-    width: 768,
-    height: 1344,
+    width: 832,
+    height: 1216,
     falImageSize: 'portrait_16_9',
     frameClass: 'aspect-[9/16] w-full max-w-[340px]',
   },
@@ -222,7 +222,6 @@ export function getRemainingImageQuota(
 export function canGenerateImage(
   profile: UserQuotaProfile,
   qualityTier: QualityTier,
-  isRaw: boolean,
   nowMs: number = Date.now()
 ): { allowed: boolean; reason?: string } {
   const { profile: current } = applyDailyUsageReset(profile, nowMs);
@@ -249,19 +248,12 @@ export function canGenerateImage(
       reason: `Günlük LOW model limitine (${DAILY_LIMITS.lowImg}/${DAILY_LIMITS.lowImg}) ulaştın. Sınırsız erişim için aboneliğini adminden rica ederek yükselt.`,
     };
   }
-  if (isRaw && remaining.raw <= 0) {
-    return {
-      allowed: false,
-      reason: `Günlük RAW mod limitine (${DAILY_LIMITS.rawImg}/${DAILY_LIMITS.rawImg}) ulaştın. STD modunda devam edebilir veya aboneliğini yükseltebilirsin.`,
-    };
-  }
   return { allowed: true };
 }
 
 export function recordImageUsageLocally(
   profile: UserQuotaProfile,
   qualityTier: QualityTier,
-  isRaw: boolean,
   nowMs: number = Date.now()
 ): UserQuotaProfile {
   const { profile: current } = applyDailyUsageReset(profile, nowMs);
@@ -274,7 +266,6 @@ export function recordImageUsageLocally(
     highImg: current.dailyUsage.highImg + (qualityTier === 'high' ? 1 : 0),
     midImg: current.dailyUsage.midImg + (qualityTier === 'mid' ? 1 : 0),
     lowImg: current.dailyUsage.lowImg + (qualityTier === 'low' ? 1 : 0),
-    rawImg: current.dailyUsage.rawImg + (isRaw ? 1 : 0),
   };
 
   return {
@@ -402,7 +393,7 @@ export function formatQuotaBadge(
   }
 
   const rem = getRemainingImageQuota(profile, nowMs);
-  return `H:${rem.high} · M:${rem.mid} · L:${rem.low} · RAW:${rem.raw}`;
+  return `H:${rem.high} · M:${rem.mid} · L:${rem.low}`;
 }
 
 export function mapFirebaseErrorMessage(codeOrMessage: string, hostname = ''): {
@@ -672,3 +663,24 @@ export function getInitials(name: string): string {
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
+
+export const PRIVACY_BLUR_STORAGE_KEY = 'onbound_privacy_blur_v1';
+
+export function parsePrivacyBlurStorage(raw: string | null): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
+}
+
+export function serializePrivacyBlurStorage(enabled: boolean): string {
+  return enabled ? '1' : '0';
+}
+
+export function isArtworkPrivacyBlurred(
+  privacyBlurEnabled: boolean,
+  peekedArtworkIds: Record<string, boolean>,
+  artworkId: string
+): boolean {
+  return Boolean(privacyBlurEnabled && !peekedArtworkIds[artworkId]);
+}
+

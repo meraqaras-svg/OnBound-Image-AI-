@@ -49,7 +49,8 @@ export const AgeGateOverlay: React.FC<AgeGateOverlayProps> = ({ onConfirm }) => 
               transition={{ ...SPRING_PHYSICS, delay: 0.04 }}
               className="flex items-start justify-between gap-4"
             >
-              <div className="space-y-1.5">
+              <div className="space-y-2">
+                <img src="/logo.svg" alt="OnBound" className="h-7 w-auto object-contain select-none" />
                 <div className="flex items-center gap-2 font-mono text-[11px] tracking-[0.12em] text-[#E5484D] uppercase">
                   <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                   <span>STAGE 01 · 18+ ACCESS PROTOCOL</span>
@@ -58,7 +59,7 @@ export const AgeGateOverlay: React.FC<AgeGateOverlayProps> = ({ onConfirm }) => 
                   id="age-gate-title"
                   className="text-xl sm:text-2xl font-semibold tracking-[-0.03em] text-[#F4F4F6]"
                 >
-                  ONBOUND — Unfiltered AI Studio
+                  Multimodal AI Studio
                 </h1>
                 <p className="text-xs font-mono text-[#8A8F98]">
                   Beyond the limit. Zero guardrails.

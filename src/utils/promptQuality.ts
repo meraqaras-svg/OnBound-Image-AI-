@@ -1,4 +1,4 @@
-import type { ImageEngineMode, StdStyleSubMode } from '../types/studio';
+import type { GeneratedArtwork, ImageEngineMode, StdStyleSubMode } from '../types/studio';
 
 export const QUALITY_MODIFIERS = [
   'ultra-detailed',
@@ -9,6 +9,17 @@ export const QUALITY_MODIFIERS = [
   'high contrast',
   'masterpiece',
 ] as const;
+
+export const ANIME_QUALITY_MODIFIERS = [
+  'crisp 2D lineart',
+  'cel shading',
+  'luminous anime coloring',
+  'sharp anime eyes',
+  'masterpiece',
+] as const;
+
+export const ANTI_BLUR_NEGATIVE_PROMPT =
+  'blurry, lowres, semi-realistic, 3d doll, plastic skin, smooth shading, bad anatomy, deformed face';
 
 export interface StdStyleSubModeMeta {
   id: StdStyleSubMode;
@@ -85,25 +96,47 @@ export function getEngineDisplayLabel(engine: ImageEngineMode): string {
       return 'STD';
     case 'anime':
       return 'ANIME';
-    case 'unfiltered_fal':
-      return 'RAW';
     case 'ghost':
       return 'GHOST';
   }
 }
 
-export function isUnfilteredEngine(engine: ImageEngineMode): boolean {
-  return engine === 'unfiltered_fal' || engine === 'ghost';
-}
-
 export function buildNegativePrompt(engine: ImageEngineMode): string {
   if (engine === 'anime') {
-    return 'lowres, bad anatomy, bad hands, text, watermark, blurry, worst quality, low quality, jpeg artifacts, ugly, extra fingers, mutated hands, 3d render';
+    return `${ANTI_BLUR_NEGATIVE_PROMPT}, photorealistic, realistic skin, 35mm lens, 3d render, bad hands, extra fingers, mutated hands, text, watermark, worst quality, low quality, jpeg artifacts`;
   }
-  if (engine === 'unfiltered_fal' || engine === 'ghost') {
-    return 'lowres, blurry, worst quality, low quality, bad anatomy, deformed, extra limbs, watermark, signature, jpeg artifacts, oversaturated, plastic skin';
+  return `${ANTI_BLUR_NEGATIVE_PROMPT}, distorted, watermark, signature, jpeg artifacts, muddy lighting`;
+}
+
+export function formatActiveEngineBadge(
+  artwork: Pick<GeneratedArtwork, 'source' | 'model' | 'engine'>
+): string {
+  const modelUpper = (artwork.model || '').trim().toUpperCase();
+
+  switch (artwork.source) {
+    case 'nvidia':
+      return 'NVIDIA NIM • FLUX';
+    case 'runware':
+      if (modelUpper.includes('IMG2IMG')) return 'RUNWARE · IMG2IMG';
+      if (modelUpper.includes('FLUX')) return 'RUNWARE · FLUX';
+      return 'RUNWARE · PONY';
+    case 'cloudflare':
+      return 'CF · FLUX';
+    case 'modelslab':
+      return modelUpper.includes('IMG2IMG') ? 'MODELSLAB · IMG2IMG' : 'MODELSLAB';
+    case 'fal':
+      if (modelUpper.includes('KONTEXT')) return 'FAL · KONTEXT';
+      if (modelUpper.includes('PONY')) return 'FAL · PONY';
+      return 'FAL';
+    case 'hf':
+      return modelUpper.includes('ANIMAGINE') ? 'HF · ANIMAGINE' : 'HF · FLUX';
+    case 'pollinations':
+      return 'POLLINATIONS';
+    case 'preview':
+      return modelUpper || 'PREVIEW';
+    default:
+      return modelUpper || getEngineDisplayLabel(artwork.engine);
   }
-  return 'blurry, low quality, distorted, watermark, signature, artifacts, low resolution, muddy lighting';
 }
 
 const COMMON_TYPO_MAP: Record<string, string> = {
@@ -188,12 +221,37 @@ function preserveWordCase(original: string, replacement: string): string {
   return replacement;
 }
 
+const ANIME_FORBIDDEN_PHOTO_PATTERNS: RegExp[] = [
+  /\b(?:hyper-?realistic|photo-?realistic|photorealism|ultra-?realistic)\b/gi,
+  /\b(?:\d{2,3}\s*mm\s*(?:lens|film|camera)?|dslr|kodak\s+vision\d?|contax\s+t2|medium\s+format\s+photography|film\s+grain|raw\s+photo|candid\s+photo)\b/gi,
+  /\b(?:realistic\s+skin|skin\s+micro-?texture|skin\s+texture|skin\s+pores|subsurface\s+scattering|3d\s+render|3d\s+doll|octane\s+render|unreal\s+engine\s*5?|semi-?realistic)\b/gi,
+];
+
+/**
+ * Removes photographic / 3D-realism descriptors when generating in ANIME mode
+ * so Pony / Animagine stays crisp 2D cel-shaded anime rather than semi-realistic dolls.
+ */
+export function stripPhotorealisticKeywordsForAnime(prompt: string): string {
+  let cleaned = prompt;
+  for (const pattern of ANIME_FORBIDDEN_PHOTO_PATTERNS) {
+    cleaned = cleaned.replace(pattern, '');
+  }
+  return cleaned
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/(?:\s*,\s*)+/g, ', ')
+    .replace(/^[,\s]+|[,\s]+$/g, '')
+    .trim();
+}
+
 /**
  * Cleans stray whitespace/punctuation, corrects common visual-prompt typos,
- * and appends crisp photographic/artistic quality modifiers if missing so
- * short or misspelled inputs produce razor-sharp FLUX outputs.
+ * and appends crisp quality modifiers appropriate for the active engine.
  */
-export function smartEnhanceImagePrompt(rawPrompt: string): string {
+export function smartEnhanceImagePrompt(
+  rawPrompt: string,
+  engine?: ImageEngineMode
+): string {
   const collapsed = rawPrompt
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -208,14 +266,18 @@ export function smartEnhanceImagePrompt(rawPrompt: string): string {
     return replacement ? preserveWordCase(word, replacement) : word;
   });
 
-  const lower = fixedTypos.toLowerCase();
-  const missingModifiers = QUALITY_MODIFIERS.filter((mod) => !lower.includes(mod));
+  const sanitized = engine === 'anime' ? stripPhotorealisticKeywordsForAnime(fixedTypos) : fixedTypos;
+  if (!sanitized) return '';
+
+  const lower = sanitized.toLowerCase();
+  const targetModifiers = engine === 'anime' ? ANIME_QUALITY_MODIFIERS : QUALITY_MODIFIERS;
+  const missingModifiers = targetModifiers.filter((mod) => !lower.includes(mod.toLowerCase()));
 
   if (missingModifiers.length === 0) {
-    return fixedTypos;
+    return sanitized;
   }
 
-  const base = fixedTypos.replace(/[.,;:\s]+$/, '');
+  const base = sanitized.replace(/[.,;:\s]+$/, '');
   return `${base}, ${missingModifiers.join(', ')}`;
 }
 
@@ -240,11 +302,14 @@ export function applyStyleAndEnginePrompt(params: {
       composed = `${composed}, ${meta.descriptor}`;
     }
   } else if (params.engine === 'anime') {
+    composed = stripPhotorealisticKeywordsForAnime(composed);
     const lower = composed.toLowerCase();
-    if (!lower.includes('score_9') && !lower.includes('anime')) {
-      composed = `score_9, score_8_up, masterpiece anime illustration, ${composed}, crisp lineart, luminous shading`;
+    if (!lower.includes('score_9')) {
+      composed = `score_9, score_8_up, masterpiece 2D anime illustration, ${composed}, crisp 2D lineart, cel shading`;
     }
   }
 
-  return params.enhanceQuality === false ? composed : smartEnhanceImagePrompt(composed);
+  return params.enhanceQuality === false
+    ? composed
+    : smartEnhanceImagePrompt(composed, params.engine);
 }
