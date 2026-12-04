@@ -1053,37 +1053,37 @@ async function handleOpenAiChatRequest(req: express.Request, res: express.Respon
   res.status(lastStatus === 429 ? 429 : 502).json({ error: lastError });
 }
 
+export const app = express();
+app.disable('x-powered-by');
+const smallJson = express.json({ limit: '128kb' });
+const mediaJson = express.json({ limit: '6mb' });
+
+app.post('/api/chat', mediaJson, (req, res) => {
+  void handleOpenAiChatRequest(req, res);
+});
+app.post('/api/nvidia-image', smallJson, (req, res) => {
+  void handleNvidiaImageRequest(req, res);
+});
+app.post('/api/cf-image', smallJson, (req, res) => {
+  void handleCloudflareImageRequest(req, res);
+});
+app.post('/api/cloudflare-ai', smallJson, (req, res) => {
+  void handleCloudflareImageRequest(req, res);
+});
+app.post('/api/runware-image', mediaJson, (req, res) => {
+  void handleRunwareImageRequest(req, res);
+});
+app.post('/api/modelslab-image', mediaJson, (req, res) => {
+  void handleModelslabImageRequest(req, res);
+});
+app.post('/api/chat-vision', mediaJson, (req, res) => {
+  void handleGeminiChatVisionRequest(req, res);
+});
+app.post('/api/check-celebrity', mediaJson, (req, res) => {
+  void handleCelebrityCheckRequest(req, res);
+});
+
 async function startServer() {
-  const app = express();
-  app.disable('x-powered-by');
-  const smallJson = express.json({ limit: '128kb' });
-  const mediaJson = express.json({ limit: '6mb' });
-
-  app.post('/api/chat', mediaJson, (req, res) => {
-    void handleOpenAiChatRequest(req, res);
-  });
-  app.post('/api/nvidia-image', smallJson, (req, res) => {
-    void handleNvidiaImageRequest(req, res);
-  });
-  app.post('/api/cf-image', smallJson, (req, res) => {
-    void handleCloudflareImageRequest(req, res);
-  });
-  app.post('/api/cloudflare-ai', smallJson, (req, res) => {
-    void handleCloudflareImageRequest(req, res);
-  });
-  app.post('/api/runware-image', mediaJson, (req, res) => {
-    void handleRunwareImageRequest(req, res);
-  });
-  app.post('/api/modelslab-image', mediaJson, (req, res) => {
-    void handleModelslabImageRequest(req, res);
-  });
-  app.post('/api/chat-vision', mediaJson, (req, res) => {
-    void handleGeminiChatVisionRequest(req, res);
-  });
-  app.post('/api/check-celebrity', mediaJson, (req, res) => {
-    void handleCelebrityCheckRequest(req, res);
-  });
-
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1109,4 +1109,8 @@ async function startServer() {
   });
 }
 
-void startServer();
+if (!process.env.VERCEL) {
+  void startServer();
+}
+
+export default app;
