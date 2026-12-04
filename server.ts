@@ -1,13 +1,7 @@
-import 'dotenv/config';
-import crypto from 'crypto';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const CF_ACCOUNT_ID_PATTERN = /^[a-zA-Z0-9_-]{8,64}$/;
@@ -64,13 +58,14 @@ function clampDimension(raw: unknown, fallback: number): number {
 }
 
 function getServerCloudflarePool(): CloudflarePair[] {
-  const primaryIds = splitEnvList(process.env.VITE_CF_ACCOUNT_ID);
-  const accountIds =
-    primaryIds.length > 0 ? primaryIds : splitEnvList(process.env.CF_ACCOUNT_ID);
-
-  const primaryTokens = splitEnvList(process.env.VITE_CF_API_TOKEN);
-  const tokens =
-    primaryTokens.length > 0 ? primaryTokens : splitEnvList(process.env.CF_API_TOKEN);
+  const accountIds = mergeServerKeyPool([
+    process.env.CF_ACCOUNT_ID,
+    process.env.VITE_CF_ACCOUNT_ID,
+  ]);
+  const tokens = mergeServerKeyPool([
+    process.env.CF_API_TOKEN,
+    process.env.VITE_CF_API_TOKEN,
+  ]);
 
   if (accountIds.length === 0 || tokens.length === 0) {
     return [];
@@ -99,30 +94,41 @@ const NVIDIA_NIM_TIMEOUT_MS = 45_000;
 
 function getServerNvidiaPool(): string[] {
   return mergeServerKeyPool([
-    process.env.VITE_NVIDIA_API_KEY,
     process.env.NVIDIA_API_KEY,
+    process.env.VITE_NVIDIA_API_KEY,
+    process.env.NVIDIA_FLUX_SCHNELL_KEY,
+    process.env.VITE_NVIDIA_FLUX_SCHNELL_KEY,
   ]);
 }
 
 function getServerOpenAiPool(): string[] {
   return mergeServerKeyPool([
-    process.env.VITE_GPT_AI_API,
-    process.env.GPT_AI_API,
     process.env.OPENAI_API_KEY,
+    process.env.GPT_AI_API,
+    process.env.VITE_GPT_AI_API,
+  ]);
+}
+
+function getServerOpenRouterPool(): string[] {
+  return mergeServerKeyPool([
+    process.env.OPENROUTER_API_KEY,
+    process.env.OPENROUTER_API_KEY_2,
+    process.env.VITE_OPENROUTER_API_KEY,
+    process.env.VITE_OPENROUTER_API_KEY_2,
   ]);
 }
 
 function getServerRunwarePool(): string[] {
   return mergeServerKeyPool([
-    process.env.VITE_RUNWARE_API_KEY,
     process.env.RUNWARE_API_KEY,
+    process.env.VITE_RUNWARE_API_KEY,
   ]);
 }
 
 function getServerModelslabPool(): string[] {
   return mergeServerKeyPool([
-    process.env.VITE_MODELSLAB_KEY,
     process.env.MODELSLAB_KEY,
+    process.env.VITE_MODELSLAB_KEY,
   ]);
 }
 
@@ -712,9 +718,10 @@ async function handleModelslabImageRequest(req: express.Request, res: express.Re
   res.status(503).json({ error: 'ModelsLab API unavailable' });
 }
 
-function getServerGeminiClient(): GoogleGenAI | null {
+async function getServerGeminiClient() {
   const apiKey = cleanEnv(process.env.GEMINI_API_KEY);
   if (!apiKey) return null;
+  const { GoogleGenAI } = await import('@google/genai');
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -758,7 +765,7 @@ async function handleGeminiChatVisionRequest(req: express.Request, res: express.
     return;
   }
 
-  const ai = getServerGeminiClient();
+  const ai = await getServerGeminiClient();
   if (!ai) {
     res.status(503).json({ error: 'Gemini API not configured', code: 'not_configured' });
     return;
@@ -890,7 +897,7 @@ async function handleCelebrityCheckRequest(req: express.Request, res: express.Re
     return;
   }
 
-  const ai = getServerGeminiClient();
+  const ai = await getServerGeminiClient();
   if (!ai) {
     res.status(503).json({ error: 'Gemini API not configured', code: 'not_configured' });
     return;
@@ -1058,6 +1065,20 @@ app.disable('x-powered-by');
 const smallJson = express.json({ limit: '128kb' });
 const mediaJson = express.json({ limit: '6mb' });
 
+app.get('/api/health', (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    runtime: process.env.VERCEL ? 'vercel' : 'node',
+    providers: {
+      nvidia: getServerNvidiaPool().length > 0,
+      runware: getServerRunwarePool().length > 0,
+      cloudflare: getServerCloudflarePool().length > 0,
+      openai: getServerOpenAiPool().length > 0,
+      openrouter: getServerOpenRouterPool().length > 0,
+    },
+  });
+});
+
 app.post('/api/chat', mediaJson, (req, res) => {
   void handleOpenAiChatRequest(req, res);
 });
@@ -1083,16 +1104,45 @@ app.post('/api/check-celebrity', mediaJson, (req, res) => {
   void handleCelebrityCheckRequest(req, res);
 });
 
+app.use(
+  (
+    err: unknown,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    if (res.headersSent) return;
+    const status =
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message =
+      err instanceof Error ? err.message : 'Internal server error';
+    res.status(status).json({ error: message, status });
+  }
+);
+
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
+  try {
+    const dotenvPkg = 'dotenv/config';
+    await import(dotenvPkg);
+  } catch {
+    // Environment variables already injected by host runtime
+  }
+
+  if (!process.env.VERCEL && process.env.NODE_ENV !== 'production') {
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = (await import(vitePkg)) as typeof import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
