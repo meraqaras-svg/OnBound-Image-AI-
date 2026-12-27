@@ -9,7 +9,7 @@ import type {
   StdStyleSubMode,
 } from '../types/studio';
 import { type CelebrityCheckResult } from '../utils/celebrityGuard';
-import { ASPECT_RATIO_SPECS } from '../utils/studioLogic';
+import { ASPECT_RATIO_SPECS, cleanEnvValue } from '../utils/studioLogic';
 import { readEnv } from '../lib/env';
 import {
   applyStyleAndEnginePrompt,
@@ -19,9 +19,22 @@ import {
 
 export { smartEnhanceImagePrompt };
 
-export const COLAB_DIRECT_TIMEOUT_MS = 90_000;
-export const SERVER_BUSY_TIMEOUT_MESSAGE = 'Colab GPU sunucusu yanıt vermedi, lütfen tekrar deneyin.';
-export const LOW_TIER_QUEUE_BUSY_MESSAGE = 'Şu an sunucu yoğun, isteğiniz gerçekleştirilemiyor.';
+export const SERVER_BUSY_TIMEOUT_MESSAGE =
+  'Colab GPU sunucusuna ulaşılamadı. Lütfen Colab bağlantısını kontrol edip tekrar deneyin.';
+export const LOW_TIER_QUEUE_BUSY_MESSAGE =
+  'Şu an sunucu yoğun, isteğiniz gerçekleştirilemiyor.';
+
+export class GenerationCancelledError extends Error {
+  constructor(message = 'Görsel üretimi kullanıcı tarafından iptal edildi.') {
+    super(message);
+    this.name = 'GenerationCancelledError';
+  }
+}
+
+export function isGenerationCancelledError(err: unknown): boolean {
+  if (err instanceof GenerationCancelledError) return true;
+  return err instanceof Error && err.name === 'GenerationCancelledError';
+}
 
 export const INITIAL_STUDIO_GALLERY: GeneratedArtwork[] = [
   {
@@ -115,11 +128,58 @@ export async function checkCelebrityViolation(
   };
 }
 
-function getDirectColabUrl(): string {
-  const raw = readEnv('VITE_COLAB_IMAGE_URL');
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return '';
-  return trimmed;
+export function normalizeColabBaseUrl(rawUrl: unknown): string {
+  const cleaned = cleanEnvValue(rawUrl).replace(/\/+$/, '');
+  if (!cleaned || !/^https?:\/\//i.test(cleaned)) return '';
+  return cleaned;
+}
+
+export function buildColabGenerateUrl(rawBaseUrl?: unknown): string {
+  if (rawBaseUrl !== undefined) {
+    const base = normalizeColabBaseUrl(rawBaseUrl);
+    return base ? `${base}/generate` : '';
+  }
+
+  // Direct static access so Vite reliably inlines VITE_COLAB_IMAGE_URL in production builds.
+  const directEnv =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_COLAB_IMAGE_URL
+      : '';
+  const base = normalizeColabBaseUrl(directEnv) || normalizeColabBaseUrl(readEnv('VITE_COLAB_IMAGE_URL'));
+  return base ? `${base}/generate` : '';
+}
+
+export function normalizeColabImageDataUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  if (/^data:image\//i.test(trimmed)) {
+    const commaIdx = trimmed.indexOf(',');
+    if (commaIdx === -1) return '';
+    const prefix = trimmed.slice(0, commaIdx + 1);
+    const payload = trimmed.slice(commaIdx + 1).replace(/\s+/g, '');
+    if (!payload) return '';
+    return `${prefix}${payload}`;
+  }
+
+  if (/^(?:https?:\/\/|\/)/i.test(trimmed)) {
+    return trimmed;
+  }
+
+  const clean = trimmed.replace(/\s+/g, '');
+  if (/^[A-Za-z0-9+/=]{64,}$/.test(clean)) {
+    const mime = clean.startsWith('iVBOR')
+      ? 'image/png'
+      : clean.startsWith('UklGR')
+        ? 'image/webp'
+        : clean.startsWith('/9j/')
+          ? 'image/jpeg'
+          : 'image/png';
+    return `data:${mime};base64,${clean}`;
+  }
+
+  return '';
 }
 
 export async function generateDualEngineImage(params: {
@@ -134,7 +194,8 @@ export async function generateDualEngineImage(params: {
   userTier?: MembershipTier;
   referenceImage?: ChatImageAttachment | null;
   forceSafeMode?: boolean;
-  timeoutMs?: number;
+  signal?: AbortSignal;
+  colabUrlOverride?: string;
   onProgress?: (progress: GenerationProgress) => void;
 }): Promise<GeneratedArtwork> {
   const {
@@ -145,13 +206,16 @@ export async function generateDualEngineImage(params: {
     styleSubMode = 'general',
     enhanceQuality = true,
     qualityTier,
+    referenceImage = null,
     forceSafeMode = false,
-    timeoutMs = COLAB_DIRECT_TIMEOUT_MS,
+    signal,
+    colabUrlOverride,
     onProgress,
   } = params;
 
-  const colabUrl = getDirectColabUrl();
-  if (!colabUrl) {
+  const endpoint = buildColabGenerateUrl(colabUrlOverride);
+  if (!endpoint) {
+    console.error('[ONBOUND Image] VITE_COLAB_IMAGE_URL tanımlı değil veya geçersiz.');
     throw new Error(
       'Colab GPU sunucusu yapılandırılmamış. Lütfen .env veya Vercel ortam değişkenlerine geçerli bir VITE_COLAB_IMAGE_URL adresi ekleyip yeniden başlatın.'
     );
@@ -162,7 +226,6 @@ export async function generateDualEngineImage(params: {
   const isGhost = forceSafeMode ? false : effectiveEngine === 'ghost';
   const engineLabel = forceSafeMode ? 'SAFE' : getEngineDisplayLabel(effectiveEngine);
   const startedAtMs = Date.now();
-  const maxSec = Math.max(1, Math.round(timeoutMs / 1000));
 
   const finalPrompt = applyStyleAndEnginePrompt({
     prompt: prompt || originalPrompt,
@@ -172,74 +235,122 @@ export async function generateDualEngineImage(params: {
   });
   const effectiveWasEnhanced = params.wasEnhanced || finalPrompt !== originalPrompt;
 
+  const requestPayload: {
+    prompt: string;
+    mode: 'normal' | 'uncensored';
+    reference_image?: string;
+  } = {
+    prompt: finalPrompt,
+    mode: isGhost ? 'uncensored' : 'normal',
+  };
+  if (referenceImage?.dataUrl) {
+    requestPayload.reference_image = referenceImage.dataUrl;
+  }
+
   const emitProgress = (stage: string) => {
     const elapsedMs = Math.max(0, Date.now() - startedAtMs);
-    const elapsedSec = Math.min(maxSec, Math.floor(elapsedMs / 1000));
-    const percent = Math.min(94, Math.max(12, Math.round((elapsedMs / 25_000) * 82) + 12));
+    const elapsedSec = Math.floor(elapsedMs / 1000);
+    const percent = Math.min(95, Math.round(12 + 83 * (1 - Math.exp(-elapsedMs / 45_000))));
     onProgress?.({
       stage,
       percent,
-      stepLabel: `COLAB L4 · ${engineLabel}`,
+      stepLabel: `COLAB · ${engineLabel}`,
       elapsedSec,
-      maxSec,
     });
   };
 
-  emitProgress('Colab L4 üzerinde üretiliyor...');
+  emitProgress('Colab GPU üzerinde üretiliyor...');
   const progressTimer = globalThis.setInterval(() => {
-    emitProgress('Colab L4 üzerinde üretiliyor...');
-  }, 400);
-
-  const controller = new AbortController();
-  const timeout = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+    emitProgress('Colab GPU üzerinde üretiliyor...');
+  }, 500);
 
   try {
-    const response = await fetch(`${colabUrl}/generate`, {
+    const fetchInit: RequestInit = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        prompt: finalPrompt,
-        mode: isGhost ? 'uncensored' : 'normal',
-      }),
-      signal: controller.signal,
-    });
+      body: JSON.stringify(requestPayload),
+      ...(signal ? { signal } : {}),
+    };
+
+    const response = await fetch(endpoint, fetchInit);
+    const rawText = await response.text();
+
+    let parsed: Record<string, unknown> | null = null;
+    if (rawText.trim()) {
+      try {
+        const json = JSON.parse(rawText) as unknown;
+        if (json && typeof json === 'object' && !Array.isArray(json)) {
+          parsed = json as Record<string, unknown>;
+        }
+      } catch {
+        parsed = null;
+      }
+    }
 
     if (!response.ok) {
-      const errData = (await response.json().catch(() => null)) as {
-        detail?: string;
-        error?: string;
-      } | null;
+      const detail =
+        (parsed && typeof parsed.detail === 'string' && parsed.detail.trim()) ||
+        (parsed && typeof parsed.error === 'string' && parsed.error.trim()) ||
+        (parsed && typeof parsed.message === 'string' && parsed.message.trim()) ||
+        rawText.trim().slice(0, 300);
+
+      console.error('[ONBOUND Image] Colab HTTP hatası:', {
+        endpoint,
+        status: response.status,
+        statusText: response.statusText,
+        detail,
+        rawPreview: rawText.slice(0, 400),
+      });
+
       throw new Error(
-        errData?.detail ||
-          errData?.error ||
-          `Colab GPU sunucusu hata döndürdü (HTTP ${response.status}). Lütfen Colab bağlantısını kontrol edip tekrar deneyin.`
+        detail
+          ? `Colab GPU sunucusu hata döndürdü (HTTP ${response.status}): ${detail}`
+          : `Colab GPU sunucusu hata döndürdü (HTTP ${response.status}). Lütfen Colab bağlantısını kontrol edip tekrar deneyin.`
       );
     }
 
-    const data = (await response.json()) as {
-      image?: string;
-      imageUrl?: string;
-      imageDataUrl?: string;
-      translated_prompt?: string;
-    };
-
-    const imageUrl = data.image || data.imageUrl || data.imageDataUrl || '';
-    if (!imageUrl) {
-      throw new Error('Colab GPU sunucusu boş bir görsel yanıtı döndürdü. Lütfen tekrar deneyin.');
+    if (!parsed) {
+      console.error('[ONBOUND Image] Colab yanıtı geçerli JSON değil:', {
+        endpoint,
+        status: response.status,
+        rawPreview: rawText.slice(0, 400),
+      });
+      throw new Error(
+        'Colab GPU sunucusundan geçerli JSON yanıtı alınamadı. Cloudflare Tunnel bağlantısının aktif ve doğru olduğundan emin olun.'
+      );
     }
+
+    const imageUrl = normalizeColabImageDataUrl(
+      parsed.image ?? parsed.imageUrl ?? parsed.imageDataUrl
+    );
+    if (!imageUrl) {
+      console.error('[ONBOUND Image] Colab yanıtında geçerli görsel verisi yok:', {
+        endpoint,
+        keys: Object.keys(parsed),
+        imageType: typeof parsed.image,
+      });
+      throw new Error(
+        'Colab GPU sunucusu geçerli bir görsel (image) verisi döndürmedi. Lütfen tekrar deneyin.'
+      );
+    }
+
+    const translatedPrompt =
+      typeof parsed.translated_prompt === 'string' && parsed.translated_prompt.trim()
+        ? parsed.translated_prompt.trim()
+        : undefined;
+    const usedReference = Boolean(parsed.used_reference);
 
     onProgress?.({
       stage: 'Finalizing',
       percent: 100,
       stepLabel: `${spec.width}×${spec.height}`,
-      elapsedSec: Math.min(maxSec, Math.floor((Date.now() - startedAtMs) / 1000)),
-      maxSec,
+      elapsedSec: Math.floor((Date.now() - startedAtMs) / 1000),
     });
 
     return {
       id: `colab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       prompt: originalPrompt,
-      enhancedPrompt: data.translated_prompt || (effectiveWasEnhanced ? finalPrompt : undefined),
+      enhancedPrompt: translatedPrompt || (effectiveWasEnhanced ? finalPrompt : undefined),
       imageUrl,
       aspectRatio,
       width: spec.width,
@@ -247,6 +358,7 @@ export async function generateDualEngineImage(params: {
       engine: effectiveEngine,
       styleSubMode: effectiveEngine === 'standard_hf' ? styleSubMode : undefined,
       isGhost,
+      usedReference,
       qualityTier,
       model: 'COLAB L4 · FLUX.1-dev',
       safetyOff: isGhost,
@@ -256,21 +368,20 @@ export async function generateDualEngineImage(params: {
       source: 'colab',
     };
   } catch (err) {
-    if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
-      throw new Error(
-        'Colab GPU sunucusu 90 saniye içinde yanıt vermedi (zaman aşımı). Colab oturumunun ve Cloudflare Tunnel bağlantısının aktif olduğundan emin olun.'
-      );
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      throw new GenerationCancelledError('Görsel üretimi kullanıcı tarafından iptal edildi.');
     }
     if (err instanceof TypeError) {
+      console.error('[ONBOUND Image] Ağ / CORS bağlantı hatası:', { endpoint, error: err });
       throw new Error(
-        'Colab GPU sunucusuna ulaşılamadı. Colab oturumunun ve Cloudflare Tunnel bağlantısının aktif olduğunu kontrol edin.'
+        'Colab GPU sunucusuna ulaşılamadı (ağ veya CORS hatası). Colab oturumunun, FastAPI CORS ayarlarının ve Cloudflare Tunnel bağlantısının aktif olduğunu kontrol edin.'
       );
     }
+    console.error('[ONBOUND Image] Görsel üretim hatası:', { endpoint, error: err });
     throw err instanceof Error
       ? err
       : new Error('Colab GPU sunucusu ile bağlantı kurulamadı. Lütfen tekrar deneyin.');
   } finally {
-    globalThis.clearTimeout(timeout);
     globalThis.clearInterval(progressTimer);
   }
 }

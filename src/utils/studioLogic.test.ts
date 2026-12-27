@@ -47,8 +47,11 @@ import {
   parseProfileFromRestDoc,
 } from './firestoreRest';
 import {
-  COLAB_DIRECT_TIMEOUT_MS,
+  buildColabGenerateUrl,
   generateDualEngineImage,
+  isGenerationCancelledError,
+  normalizeColabBaseUrl,
+  normalizeColabImageDataUrl,
   normalizeImageSeed,
 } from '../services/imageService';
 import {
@@ -349,13 +352,31 @@ test('Firestore REST helpers encode/parse 3-tier profile, dailyUsage, admin user
   );
 });
 
-test('Colab-only image engine enforces 90s timeout, seed clamping, keyPool utils, and Turkish error without fallback', async () => {
+test('Colab FastAPI contract: URL sanitization, no auto-timeout, data URL normalization, detail errors, and manual cancel', async () => {
   const merged = mergeApiKeyPool([' "or_k1, or_k2" ', 'or_k2, or_k3']);
   assert.deepEqual(merged, ['or_k1', 'or_k2', 'or_k3']);
   assert.equal(shouldFailoverStatus(429), true);
   assert.equal(shouldFailoverStatus(200), false);
 
-  assert.equal(COLAB_DIRECT_TIMEOUT_MS, 90_000);
+  assert.equal(
+    normalizeColabBaseUrl('  "https://demo.trycloudflare.com///"  '),
+    'https://demo.trycloudflare.com'
+  );
+  assert.equal(
+    buildColabGenerateUrl('https://demo.trycloudflare.com//'),
+    'https://demo.trycloudflare.com/generate'
+  );
+  assert.equal(buildColabGenerateUrl('not-a-url'), '');
+  assert.equal(buildColabGenerateUrl(''), '');
+
+  const samplePngB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  assert.equal(
+    normalizeColabImageDataUrl(`data:image/png;base64,${samplePngB64.slice(0, 20)}\n  ${samplePngB64.slice(20)}`),
+    `data:image/png;base64,${samplePngB64}`
+  );
+  assert.equal(normalizeColabImageDataUrl(samplePngB64), `data:image/png;base64,${samplePngB64}`);
+  assert.equal(normalizeColabImageDataUrl(''), '');
 
   const clamped = normalizeImageSeed(1_796_144_115_523);
   assert.ok(clamped >= 1 && clamped <= 2_147_483_647);
@@ -372,6 +393,104 @@ test('Colab-only image engine enforces 90s timeout, seed clamping, keyPool utils
       }),
     /VITE_COLAB_IMAGE_URL/
   );
+
+  const originalFetch = globalThis.fetch;
+  try {
+    let capturedUrl = '';
+    let capturedInit: RequestInit | undefined;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      capturedUrl = String(input);
+      capturedInit = init;
+      return new Response(
+        JSON.stringify({
+          image: `data:image/png;base64,${samplePngB64}`,
+          translated_prompt: 'obsidian monolith, studio lighting',
+          used_reference: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const refDataUrl = `data:image/png;base64,${samplePngB64}`;
+    const result = await generateDualEngineImage({
+      prompt: 'obsidian monolith',
+      originalPrompt: 'obsidian monolith',
+      wasEnhanced: false,
+      aspectRatio: '1:1',
+      engine: 'standard_hf',
+      qualityTier: 'mid',
+      enhanceQuality: false,
+      colabUrlOverride: 'https://demo.trycloudflare.com///',
+      referenceImage: {
+        dataUrl: refDataUrl,
+        mimeType: 'image/png',
+        base64: samplePngB64,
+        width: 512,
+        height: 512,
+        name: 'ref.png',
+      },
+    });
+
+    assert.equal(capturedUrl, 'https://demo.trycloudflare.com/generate');
+    assert.equal(capturedInit?.method, 'POST');
+    assert.equal(capturedInit?.signal, undefined);
+    const body = JSON.parse(String(capturedInit?.body)) as Record<string, unknown>;
+    assert.equal(body.mode, 'normal');
+    assert.equal(body.reference_image, refDataUrl);
+    assert.equal(result.imageUrl, `data:image/png;base64,${samplePngB64}`);
+    assert.equal(result.enhancedPrompt, 'obsidian monolith, studio lighting');
+    assert.equal(result.usedReference, true);
+    assert.equal(result.source, 'colab');
+
+    // HTTP 500 { detail } surfaces cleanly
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ detail: 'CUDA out of memory' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        generateDualEngineImage({
+          prompt: 'obsidian monolith',
+          originalPrompt: 'obsidian monolith',
+          wasEnhanced: false,
+          aspectRatio: '1:1',
+          engine: 'standard_hf',
+          qualityTier: 'mid',
+          colabUrlOverride: 'https://demo.trycloudflare.com',
+        }),
+      /CUDA out of memory/
+    );
+
+    // Explicit manual AbortController cancellation
+    const controller = new AbortController();
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      })) as typeof fetch;
+
+    const pendingPromise = generateDualEngineImage({
+      prompt: 'obsidian monolith',
+      originalPrompt: 'obsidian monolith',
+      wasEnhanced: false,
+      aspectRatio: '1:1',
+      engine: 'standard_hf',
+      qualityTier: 'mid',
+      colabUrlOverride: 'https://demo.trycloudflare.com',
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    await assert.rejects(() => pendingPromise, (err: unknown) => isGenerationCancelledError(err));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('smartEnhanceImagePrompt and all 8 STD style sub-modes inject exact art-direction descriptors', () => {

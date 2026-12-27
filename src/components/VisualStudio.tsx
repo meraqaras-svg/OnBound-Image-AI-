@@ -1,6 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Download, Expand, Eye, EyeOff, Image as ImageIcon, MessageSquare, Share2, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Download,
+  Expand,
+  Eye,
+  EyeOff,
+  Image as ImageIcon,
+  MessageSquare,
+  Share2,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type {
   GeneratedArtwork,
   GenerationProgress,
@@ -17,6 +28,9 @@ interface VisualStudioProps {
   feedItems: GeneratedArtwork[];
   pendingGeneration: PendingVisualGeneration | null;
   progress: GenerationProgress | null;
+  visualError?: string | null;
+  onDismissError?: () => void;
+  onCancelGeneration?: () => void;
   userEmail: string;
   isWindowBlurred: boolean;
   privacyBlur: boolean;
@@ -32,10 +46,21 @@ interface VisualStudioProps {
 
 const SPRING = { type: 'spring' as const, stiffness: 380, damping: 32 };
 
+function formatElapsed(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  if (safe < 60) return `${safe}sn`;
+  const mins = Math.floor(safe / 60);
+  const rem = safe % 60;
+  return `${mins}dk ${rem}sn`;
+}
+
 export const VisualStudio: React.FC<VisualStudioProps> = ({
   feedItems,
   pendingGeneration,
   progress,
+  visualError = null,
+  onDismissError,
+  onCancelGeneration,
   userEmail,
   isWindowBlurred,
   privacyBlur,
@@ -56,10 +81,9 @@ export const VisualStudio: React.FC<VisualStudioProps> = ({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [feedItems.length, pendingGeneration?.id]);
+  }, [feedItems.length, pendingGeneration?.id, visualError]);
 
   const elapsedSec = progress?.elapsedSec ?? 0;
-  const maxSec = progress?.maxSec ?? 90;
 
   return (
     <div
@@ -142,11 +166,16 @@ export const VisualStudio: React.FC<VisualStudioProps> = ({
                           <img
                             src={art.imageUrl}
                             alt={art.prompt}
-                            referrerPolicy="no-referrer"
+                            referrerPolicy={art.imageUrl.startsWith('data:') ? undefined : 'no-referrer'}
                             draggable={!isGhost}
-                            onError={() =>
-                              setImageFailed((prev) => ({ ...prev, [art.id]: true }))
-                            }
+                            onError={() => {
+                              console.error('[ONBOUND VisualStudio] Görsel <img> olarak yüklenemedi:', {
+                                id: art.id,
+                                srcLength: art.imageUrl?.length ?? 0,
+                                srcPrefix: art.imageUrl?.slice(0, 80),
+                              });
+                              setImageFailed((prev) => ({ ...prev, [art.id]: true }));
+                            }}
                             data-privacy-blurred={isPrivacyHidden ? 'true' : 'false'}
                             className={`block max-h-[calc(100vh-310px)] w-auto max-w-full object-contain rounded-2xl transition-[transform,filter] duration-300 ${
                               isPrivacyHidden
@@ -158,8 +187,11 @@ export const VisualStudio: React.FC<VisualStudioProps> = ({
                           />
                         ) : (
                           <div className="flex h-64 w-80 flex-col items-center justify-center gap-3 bg-gradient-to-br from-[#0F1016] via-[#060608] to-[#190D11] p-6 text-center">
-                            <ImageIcon className="w-7 h-7 text-[#8A8F98]" aria-hidden="true" />
-                            <p className="max-w-md text-sm text-[#F4F4F6]/85">{art.prompt}</p>
+                            <ImageIcon className="w-7 h-7 text-[#E5484D]" aria-hidden="true" />
+                            <p className="text-xs font-medium text-[#E5484D]">
+                              Görsel verisi tarayıcıda görüntülenemedi.
+                            </p>
+                            <p className="max-w-md text-xs text-[#F4F4F6]/80">{art.prompt}</p>
                           </div>
                         )}
 
@@ -331,7 +363,7 @@ export const VisualStudio: React.FC<VisualStudioProps> = ({
               );
             })}
 
-            {/* Pending Generation Turn (Prompt Bubble + 0s...90s Pulse Skeleton) */}
+            {/* Pending Generation Turn (No automatic timeout — manual Cancel only) */}
             {pendingGeneration ? (
               <motion.div
                 key={pendingGeneration.id}
@@ -380,12 +412,24 @@ export const VisualStudio: React.FC<VisualStudioProps> = ({
                         />
                       </div>
                       <div className="flex items-center justify-center gap-2 font-mono text-[11.5px] text-[#8A8F98] tabular-nums">
-                        <span>{progress?.stage || 'Creating image'}</span>
+                        <span>{progress?.stage || 'Colab GPU üzerinde üretiliyor...'}</span>
                         <span aria-hidden="true">·</span>
-                        <span className="text-[#F4F4F6]">
-                          {elapsedSec}s / {maxSec}s
-                        </span>
+                        <span className="text-[#F4F4F6]">{formatElapsed(elapsedSec)}</span>
                       </div>
+                      <p className="text-[11px] text-[#8A8F98]/80">
+                        Colab GPU üzerinde işlem 1-2 dakika sürebilir
+                      </p>
+                      {onCancelGeneration ? (
+                        <button
+                          type="button"
+                          data-testid="cancel-generation-btn"
+                          onClick={onCancelGeneration}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.14] bg-black/65 hover:bg-[#E5484D]/20 hover:border-[#E5484D]/45 px-3.5 py-1 text-[11px] font-medium text-[#F4F4F6] hover:text-[#FF9498] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5484D]/50"
+                        >
+                          <X className="w-3 h-3" aria-hidden="true" />
+                          <span>İptal</span>
+                        </button>
+                      ) : null}
                     </div>
                   </div>
                 </div>
@@ -393,6 +437,37 @@ export const VisualStudio: React.FC<VisualStudioProps> = ({
             ) : null}
           </div>
         )}
+
+        {visualError ? (
+          <motion.div
+            role="alert"
+            data-testid="visual-error-banner"
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={SPRING}
+            className="mt-6 flex items-start gap-3 rounded-2xl border border-[#E5484D]/45 bg-[#190A0D]/90 px-4 py-3.5 text-sm text-[#F4F4F6] shadow-[0_12px_36px_rgba(0,0,0,0.55)]"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#E5484D]" aria-hidden="true" />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[#FF9498]">
+                Görsel Üretim Hatası
+              </p>
+              <p className="text-xs leading-relaxed text-[#F4F4F6]/90 break-words">
+                {visualError}
+              </p>
+            </div>
+            {onDismissError ? (
+              <button
+                type="button"
+                onClick={onDismissError}
+                aria-label="Hata mesajını kapat"
+                className="text-[#8A8F98] hover:text-[#F4F4F6] transition-colors cursor-pointer"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            ) : null}
+          </motion.div>
+        ) : null}
         <div ref={scrollEndRef} />
       </div>
     </div>

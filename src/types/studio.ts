@@ -68,6 +68,7 @@ export interface GeneratedArtwork {
   engine: ImageEngineMode;
   styleSubMode?: StdStyleSubMode;
   isGhost?: boolean;
+  usedReference?: boolean;
   qualityTier: QualityTier;
   model: string;
   safetyOff: boolean;

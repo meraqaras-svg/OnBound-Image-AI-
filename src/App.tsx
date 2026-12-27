@@ -64,6 +64,7 @@ import {
   INITIAL_STUDIO_GALLERY,
   SERVER_BUSY_TIMEOUT_MESSAGE,
   generateDualEngineImage,
+  isGenerationCancelledError,
 } from './services/imageService';
 import { INITIAL_DIALOGUE_MESSAGES, streamRawDialogue } from './services/chatService';
 import { AgeGateOverlay } from './components/AgeGateOverlay';
@@ -180,6 +181,8 @@ export default function App() {
   );
   const [visualPrompt, setVisualPrompt] = useState('');
   const [visualError, setVisualError] = useState<string | null>(null);
+  const [visualReference, setVisualReference] = useState<ChatImageAttachment | null>(null);
+  const [isAttachingReference, setIsAttachingReference] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
   const [engineMode, setEngineMode] = useState<ImageEngineMode>('standard_hf');
   const [styleSubMode, setStyleSubMode] = useState<StdStyleSubMode>('general');
@@ -187,6 +190,7 @@ export default function App() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [pendingGeneration, setPendingGeneration] = useState<PendingVisualGeneration | null>(null);
   const [genProgress, setGenProgress] = useState<GenerationProgress | null>(null);
+  const generationAbortRef = useRef<AbortController | null>(null);
 
   // Dialogue State (defaults to Normal mode; strictly text-and-image based; prior sessions archived in sidebar Geçmiş)
   const [chatMode, setChatMode] = useState<ChatMode>('normal');
@@ -371,6 +375,7 @@ export default function App() {
     setMessages([]);
     setSessionImages([]);
     setVisualPrompt('');
+    setVisualReference(null);
     setDialogueInput('');
     setChatAttachment(null);
     setVisualError(null);
@@ -393,7 +398,27 @@ export default function App() {
     }
   };
 
-  // Direct Text-to-Image Generation via Google Colab L4 (FLUX.1-dev)
+  const handleAttachVisualReference = async (file: File) => {
+    setIsAttachingReference(true);
+    setVisualError(null);
+    try {
+      const compressed = await compressImageBlobToAttachment(file, file.name || 'reference.jpg');
+      setVisualReference(compressed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Referans görsel yüklenemedi.';
+      console.error('[ONBOUND Visual] Referans görsel hazırlama hatası:', err);
+      setVisualError(msg);
+      pushToast('error', 'Referans Görsel Hatası', msg);
+    } finally {
+      setIsAttachingReference(false);
+    }
+  };
+
+  const handleCancelGeneration = useCallback(() => {
+    generationAbortRef.current?.abort();
+  }, []);
+
+  // Direct Text-to-Image / Image-to-Image Generation via Google Colab (FLUX.1-dev)
   const handleGenerateVisual = async () => {
     if (!profile) return;
     const check = validatePrompt(visualPrompt);
@@ -419,9 +444,14 @@ export default function App() {
     const chosenStyle = engineMode === 'standard_hf' ? styleSubMode : undefined;
     const chosenQuality = qualityTier;
     const chosenEnhancer = promptEnhancerEnabled;
+    const chosenReference = visualReference;
+
+    const abortController = new AbortController();
+    generationAbortRef.current = abortController;
 
     // Immediately clear prompt input & show pending turn (auto-hides Image|Chat switcher immediately)
     setVisualPrompt('');
+    setVisualReference(null);
     setVisualError(null);
     setIsGenerating(true);
 
@@ -436,11 +466,10 @@ export default function App() {
       startedAtMs: Date.now(),
     });
     setGenProgress({
-      stage: 'Creating image',
+      stage: 'Colab GPU üzerinde üretiliyor...',
       percent: 12,
       stepLabel: `${chosenQuality.toUpperCase()} · ${getEngineDisplayLabel(chosenEngine)}`,
       elapsedSec: 0,
-      maxSec: 90,
     });
 
     try {
@@ -460,29 +489,59 @@ export default function App() {
         enhanceQuality: chosenEnhancer,
         qualityTier: chosenQuality,
         userTier: profile.tier,
+        referenceImage: chosenReference,
+        signal: abortController.signal,
         onProgress: (p) => setGenProgress(p),
       });
 
-      if (isGhost) {
-        // GHOST images are strictly ephemeral: NEVER saved to Firestore or Vault archive
-        setSessionImages((prev) => addArtworkToGallery(prev, generated));
-      } else {
-        const saved = await saveGenerationToVault(profile.uid, generated);
-        setSessionImages((prev) => addArtworkToGallery(prev, saved));
-        setVault((prev) => addArtworkToGallery(prev, saved));
-        setActiveArtworkId(saved.id);
+      // Immediately render the generated image in UI before Firestore / quota side effects
+      setSessionImages((prev) => addArtworkToGallery(prev, generated));
+      if (!isGhost) {
+        setVault((prev) => addArtworkToGallery(prev, generated));
+        setActiveArtworkId(generated.id);
+
+        try {
+          const saved = await saveGenerationToVault(profile.uid, generated);
+          if (saved.id !== generated.id) {
+            const mergedArtwork = { ...saved, imageUrl: generated.imageUrl };
+            setSessionImages((prev) =>
+              prev.map((item) => (item.id === generated.id ? mergedArtwork : item))
+            );
+            setVault((prev) =>
+              prev.map((item) => (item.id === generated.id ? mergedArtwork : item))
+            );
+            setActiveArtworkId((prev) => (prev === generated.id ? saved.id : prev));
+          }
+        } catch (vaultErr) {
+          console.error('[ONBOUND Firestore] Vault kaydetme hatası:', vaultErr);
+        }
       }
 
       // Deduct quota ONLY after a valid image is produced
-      const updatedProfile = await consumeImageGenerationUsage(profile, chosenQuality);
-      setProfile(updatedProfile);
+      try {
+        const updatedProfile = await consumeImageGenerationUsage(profile, chosenQuality);
+        setProfile(updatedProfile);
+      } catch (quotaErr) {
+        console.error('[ONBOUND Quota] Kota güncelleme hatası:', quotaErr);
+      }
     } catch (error) {
-      const msg =
-        error instanceof Error && error.message
-          ? error.message
-          : SERVER_BUSY_TIMEOUT_MESSAGE;
-      pushToast('error', 'Görsel Üretim Hatası', msg);
+      if (isGenerationCancelledError(error)) {
+        setVisualPrompt(submittedPrompt);
+        if (chosenReference) {
+          setVisualReference(chosenReference);
+        }
+        pushToast('info', 'Üretim İptal Edildi', 'Görsel üretim isteği iptal edildi.');
+      } else {
+        const msg =
+          error instanceof Error && error.message
+            ? error.message
+            : SERVER_BUSY_TIMEOUT_MESSAGE;
+        console.error('[ONBOUND Visual] Görsel üretimi başarısız oldu:', error);
+        setVisualError(msg);
+        pushToast('error', 'Görsel Üretim Hatası', msg);
+      }
     } finally {
+      generationAbortRef.current = null;
       setIsGenerating(false);
       setPendingGeneration(null);
       setGenProgress(null);
@@ -731,6 +790,9 @@ export default function App() {
                       feedItems={sessionImages}
                       pendingGeneration={pendingGeneration}
                       progress={genProgress}
+                      visualError={visualError}
+                      onDismissError={() => setVisualError(null)}
+                      onCancelGeneration={handleCancelGeneration}
                       userEmail={profile.email}
                       isWindowBlurred={isWindowBlurred}
                       privacyBlur={privacyBlur}
@@ -790,6 +852,10 @@ export default function App() {
               onTogglePrivacyBlur={handleTogglePrivacyBlur}
               isGenerating={isGenerating}
               onGenerate={() => void handleGenerateVisual()}
+              visualReference={visualReference}
+              isAttachingReference={isAttachingReference}
+              onAttachVisualReference={(file) => void handleAttachVisualReference(file)}
+              onRemoveVisualReference={() => setVisualReference(null)}
               chatMode={chatMode}
               dialogueInput={dialogueInput}
               onDialogueInputChange={(v) => {
